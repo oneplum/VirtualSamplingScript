@@ -1,12 +1,40 @@
+set outputdir output
+setdir $outputdir
 set fileformat png
 setinteraction 0
-resize 512 512
-set frames 1000
+logfile temporal.log
+clearlog
+set resolution 512
+resize $resolution $resolution
+log Resolution $resolution x $resolution
+
+set frames 3
 set rotInc 0.36
 set transInc -0.001
+# 0 Head1, 1 Head2, 2 Tree1, 3 Tree2, 4 Aneurism1, 5 Aneurism2, 6 Sphere (skipped), 7 ML1, 8 ML2
+set volStart 0
+set volCount 9
+set litStart 0
+set litCount 2
+set lStart 1
+set lCount 1
+# 0 lin, 1 quadB, 2 quadBf, 3 cubicB, 4 cubicBf, 5 cr
+set mStart 0
+set mCount 6
+# 0 none, 1 linvs, 2 crvs, 3 hermvs, 4 monhermvs 
+set vmStart 0
+set vmCount 5
+# true samples: 0 1, 1 5, 2 10, 3 15
+# virtual samples: 0 1, 1 3, 2 6, 3 12
+set rateStart 0
+set rateCount 4
+# 0 rot-x, 1 rot-y, 2 rot-diag, 3 trans-x, 4 trans-y, 5 trans-z
+set motionStart 0
+set motionCount 5
 
 # volname-level-method-lighting-rate-vmethod-subdiv-transforms-axis[-r]
-repeat 9 as volume
+repeat $volCount as volume
+    set volume $volume + $volStart
     settranslation 0 0 0
     resetrotation
     if $volume == 0
@@ -93,16 +121,9 @@ repeat 9 as volume
         set useortho false
         setuseortho false
     endif
-    set outputdir $volume
-    setdir $outputdir
-    logfile temporal.log
-    clearlog
-    log resolution 512
-    log rot step $rotInc
-    log trans step $transInc
-    log frames $frames
     log Volume $volume
-    repeat 2 as lighting
+    repeat $litCount as lighting
+        set lighting $lighting + $litStart
         if $lighting == 0
             log unlit pass
             set lit n
@@ -143,11 +164,12 @@ repeat 9 as volume
                 settfparams false 0.397 0.006
             endif
         endif
-        repeat 1 as l
-            set l 1
+        repeat $lCount as l
+            set l $l + $lStart
             setLevel $l
             log Level $l
-            repeat 6 as x
+            repeat $mCount as x
+                set x $x + $mStart
                 if $x == 0
                     set method lin
                 endif
@@ -166,7 +188,8 @@ repeat 9 as volume
                 if $x == 5
                     set method cr
                 endif
-                repeat 5 as y
+                repeat $vmCount as y
+                    set y $y + $vmStart
                     if $y == 0
                         set vmethod n
                         set m $x * 13 + $lighting * 7 + $y
@@ -191,7 +214,8 @@ repeat 9 as volume
                     endif
                     setmethod $m
                     log Method $m
-                    repeat 4 as rateIter
+                    repeat $rateCount as rateIter
+                        set rateIter $rateIter + $rateStart
                         if $y == 0
                             if $rateIter == 0
                                 set rate 1
@@ -227,7 +251,8 @@ repeat 9 as volume
                             log Subdiv $subdiv
                         endif
                         set dirname $volname-$l-$method-$lit-$rate-$vmethod-$subdiv
-                        repeat 3 as transform
+                        repeat $motionCount as motion
+                            set motion $motion + $motionStart
                             settranslation 0 0 0
                             resetrotation
                             if $volume == 0
@@ -259,36 +284,40 @@ repeat 9 as volume
                             if $volume == 8
                                 settransformparams 0.84378463_-0.535941601_0.0281707458_0_0.262970418_0.458637923_0.848821521_0_-0.467838824_-0.708814919_0.527927518_0_0_0_0_1~0_0_0
                             endif
-                            if $transform == 0
+                            if $motion == 0
                                 set seqname $dirname-rot-x
                                 log $seqname
+                                log rotation $rotInc
                                 setdir $outputdir/$seqname
                                 repeat $frames as r
                                     screenshot $seqname-$r.$fileformat
                                     addrotationx $rotInc
                                 endrepeat
                             endif
-                            if $transform == 1
+                            if $motion == 1
                                 set seqname $dirname-rot-y
                                 log $seqname
+                                log rotation $rotInc
                                 setdir $outputdir/$seqname
                                 repeat $frames as r
                                     screenshot $seqname-$r.$fileformat
                                     addrotationy $rotInc
                                 endrepeat
                             endif
-                            if $transform == 2
+                            if $motion == 2
                                 set seqname $dirname-rot-diag
                                 log $seqname
+                                log rotation $rotInc
                                 setdir $outputdir/$seqname
                                 repeat $frames as r
                                     screenshot $seqname-$r.$fileformat
                                     addrotationaxis 0.57735027 0.57735027 0.57735027 $rotInc
                                 endrepeat
                             endif
-                            if $transform == 3
+                            if $motion == 3
                                 set seqname $dirname-trans-x
                                 log $seqname
+                                log translate $transInc
                                 setdir $outputdir/$seqname
                                 addtranslation 0.5 0 0
                                 repeat $frames as r
@@ -296,9 +325,10 @@ repeat 9 as volume
                                     addtranslation $transInc 0 0
                                 endrepeat
                             endif
-                            if $transform == 4
+                            if $motion == 4
                                 set seqname $dirname-trans-y
                                 log $seqname
+                                log translate $transInc
                                 setdir $outputdir/$seqname
                                 addtranslation 0 0.5 0
                                 repeat $frames as r
@@ -306,12 +336,13 @@ repeat 9 as volume
                                     addtranslation 0 $transInc 0
                                 endrepeat
                             endif
-                            if $transform == 5
+                            if $motion == 5
+                                set seqname $dirname-trans-z
                                 if $useortho
-                                    log noz
+                                    log $seqname noz
                                 else
-                                    set seqname $dirname-trans-z
                                     log $seqname
+                                    log translate $transInc
                                     setdir $outputdir/$seqname
                                     addtranslation 0 0 0.5
                                     repeat $frames as r
@@ -321,7 +352,7 @@ repeat 9 as volume
                                 endif
                             endif
                             setdir $outputdir
-                            log done
+                            log frames $frames
                         endrepeat
                     endrepeat
                 endrepeat
