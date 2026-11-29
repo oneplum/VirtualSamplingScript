@@ -8,12 +8,12 @@ set resolution 512
 resize $resolution $resolution
 log Resolution $resolution x $resolution
 
-set frames 3
+set frames 1000
 set rotInc 0.36
 set transInc -0.001
 # 0 Head1, 1 Head2, 2 Tree1, 3 Tree2, 4 Aneurism1, 5 Aneurism2, 6 Sphere (skipped), 7 ML1, 8 ML2
 set volStart 0
-set volCount 9
+set volCount 6
 set litStart 0
 set litCount 2
 set lStart 1
