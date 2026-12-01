@@ -1,95 +1,206 @@
 #!/usr/bin/env python3
+"""
+check_sequences.py - completeness / integrity check of the rendered sequences BEFORE blti.py.
+
+
+Checks per sequence folder (named like temporal.gsc: Volume-level-method-lit-rate-vmethod-subdiv-motion):
+  missing      frame numbers 0..N-1 that are absent             (fatal for blti2)
+  extra        frames >= N, duplicate numbers, files with other names
+  truncated    PNG signature / IEND chunk missing, or empty file (cheap, reads 8 + 12 bytes)
+  size         width x height in the PNG header != expected     (cheap)
+  decode       --decode: full decode with OpenCV (slow; catches corruption inside the file)
+And against the design: expected sequences that are absent, and folders that are not part of the design.
+
+Usage
+  python check_sequences.py -i [directory] --workers 16
+  python check_sequences.py -i [directory] --scenes Head1 Head2 Tree1 Tree2 Aneurism1 Aneurism2   # partial render
+  python check_sequences.py -i ... --decode                                                                # thorough
+Writes check_report.csv (one row per sequence with problems) and prints a summary.
+Exit code 0 = every expected sequence complete and clean, 1 = problems found.
+"""
+from __future__ import annotations
 
 import argparse
 import csv
+import multiprocessing as mp
 import re
+import struct
 import sys
 from pathlib import Path
 
-ORTHO = {"Head1", "Head2", "Aneurism1", "Aneurism2"}
-DEFAULT_SCENES = ["Head1", "Head2", "Tree1", "Tree2", "Aneurism1", "Aneurism2", "Sphere", "ML1", "ML2"]
+PNG_SIG = b"\x89PNG\r\n\x1a\n"
+IEND = b"\x00\x00\x00\x00IEND\xaeB`\x82"
+
+SCENES = ["Head1", "Head2", "Tree1", "Tree2", "Aneurism1", "Aneurism2", "ML1", "ML2"]
 METHODS = ["lin", "quadB", "quadBf", "cubicB", "cubicBf", "cr"]
 VMETHODS = ["linvs", "crvs", "hermvs", "monhermvs"]
-TRUE_RATES = [1, 5, 10, 15]
+RATES = [1, 5, 10, 15]
 SUBDIVS = [1, 3, 6, 12]
 MOTIONS = ["rot-x", "rot-y", "rot-diag", "trans-x", "trans-y"]
-VOLUME_INDEX = {"Head1": 0, "Head2": 1, "Tree1": 2, "Tree2": 3, "Aneurism1": 4, "Aneurism2": 5, "Sphere": 6, "ML1": 7, "ML2": 8}
-LIGHTING = ["n", "l"]
 
-def expected(scenes, levels, lits, rates, subdivs, motions):
+
+def expected_names(scenes, level, lits, motions):
     out = []
-    for sc in scenes:
+    for v in scenes:
         for lit in lits:
-            for level in levels:
-                for m in METHODS:
-                    configs = [(r, "n", 0) for r in rates] + [(1, v, s) for v in VMETHODS for s in subdivs]
-                    for rate, vm, sd in configs:
+            for m in METHODS:
+                for r in RATES:
+                    for mo in motions:
+                        out.append(f"{v}-{level}-{m}-{lit}-{r}-n-0-{mo}")
+                for vm in VMETHODS:
+                    for s in SUBDIVS:
                         for mo in motions:
-                            if mo == "trans-z" and sc in ORTHO:
-                                continue
-                            out.append(f"{sc}-{level}-{m}-{lit}-{rate}-{vm}-{sd}-{mo}")
+                            out.append(f"{v}-{level}-{m}-{lit}-1-{vm}-{s}-{mo}")
     return out
 
-def main():
-    ap = argparse.ArgumentParser()
-    ap.add_argument("outdir", type=Path)
-    ap.add_argument("--frames", type=int, default=100)
-    ap.add_argument("--levels", nargs="+", type=int, default=[1])
-    ap.add_argument("--scenes", nargs="+", default=DEFAULT_SCENES)
-    ap.add_argument("--lit", nargs="+", default=LIGHTING)
-    ap.add_argument("--rates", nargs="+", type=int, default=TRUE_RATES)
-    ap.add_argument("--subdivs", nargs="+", type=int, default=SUBDIVS)
-    ap.add_argument("--motions", nargs="+", default=MOTIONS, choices=["rot-x","rot-y","rot-diag","trans-x","trans-y","trans-z"])
-    ap.add_argument("--verify", action="store_true", help="open every image with PIL (slow) to detect truncated files")
-    ap.add_argument("--csv", type=Path, default=Path("sequence_check.csv"))
-    a = ap.parse_args()
 
-    exp = expected(a.scenes, a.levels, a.lit, a.rates, a.subdivs, a.motions)
-    present = {p.name for p in a.outdir.iterdir() if p.is_dir()} if a.outdir.is_dir() else set()
-    pat = re.compile(r"-(\d+)\." + re.escape("png") + r"$")
-    rows, bad = [], 0
-    for name in exp:
-        d = a.outdir / name
-        if name not in present:
-            rows.append((name, "MISSING_FOLDER", 0, "", "")); bad += 1; continue
-        files = [f for f in d.iterdir() if f.suffix.lower() == ".png"]
-        idx = sorted(int(m.group(1)) for f in files if (m := pat.search(f.name)))
-        note, status = "", "OK"
-        if len(files) != a.frames:
-            status = "INCOMPLETE" if len(files) < a.frames else "TOO_MANY"
-        if idx:
-            gaps = sorted(set(range(idx[0], idx[-1] + 1)) - set(idx))
-            if gaps:
-                status = "GAPS" if status == "OK" else status
-                note = f"missing indices {gaps[:10]}{'...' if len(gaps) > 10 else ''}"
-        empty = [f.name for f in files if f.stat().st_size == 0]
-        if empty:
-            status, note = "EMPTY_FILES", f"{len(empty)} zero-byte files (e.g. {empty[0]})"
-        if a.verify and status == "OK":
-            from PIL import Image
-            for f in files:
-                try:
-                    with Image.open(f) as im: im.load()
-                except Exception as e:
-                    status, note = "CORRUPT", f"{f.name}: {e}"; break
-        if status != "OK": bad += 1
-        rows.append((name, status, len(files), idx[0] if idx else "", note))
-    extra = sorted(present - set(exp))
-    with a.csv.open("w", newline="", encoding="utf-8") as h:
-        w = csv.writer(h); w.writerow(["sequence", "status", "n_images", "first_index", "note"]); w.writerows(rows)
-    print(f"expected sequences: {len(exp)}   present folders: {len(present)}   problems: {bad}")
-    from collections import Counter
-    print("status counts:", dict(Counter(r[1] for r in rows)))
-    shown = 0
-    for r in rows:
-        if r[1] != "OK":
-            if shown < 10: print(f"  {r[1]:15s} {r[2]:5d}  {r[0]}  {r[4]}")
-            shown += 1
-    if shown > 10: print(f"  ... {shown - 10} more in the CSV")
-    if extra:
-        print(f"folders not in the expected list ({len(extra)}), e.g.: {extra[:5]}")
-    print(f"full table: {a.csv}")
-    return 1 if bad else 0
+def _runs(nums):
+    """[3,4,5,9] -> '3-5,9' (first 8 runs)."""
+    if not nums:
+        return ""
+    nums = sorted(nums)
+    runs, a, b = [], nums[0], nums[0]
+    for x in nums[1:]:
+        if x == b + 1:
+            b = x
+        else:
+            runs.append((a, b))
+            a = b = x
+    runs.append((a, b))
+    s = ",".join(f"{a}" if a == b else f"{a}-{b}" for a, b in runs[:8])
+    return s + (",..." if len(runs) > 8 else "")
+
+
+def check_png(p: Path, w: int, h: int):
+    try:
+        size = p.stat().st_size
+        if size < 8 + 25 + 12:
+            return "truncated"
+        with p.open("rb") as f:
+            head = f.read(24)
+            f.seek(-12, 2)
+            tail = f.read(12)
+        if head[:8] != PNG_SIG or tail != IEND:
+            return "truncated"
+        pw, ph = struct.unpack(">II", head[16:24])
+        if (pw, ph) != (w, h):
+            return f"size {pw}x{ph}"
+    except OSError as e:
+        return f"unreadable ({e.__class__.__name__})"
+    return None
+
+
+def check_seq(args):
+    folder, n, w, h, decode = args
+    name = folder.name
+    pat = re.compile(re.escape(name) + r"-(\d+)\.png$", re.I)
+    nums, others, bad = {}, [], {}
+    dup = []
+    for p in folder.iterdir():
+        if not p.is_file():
+            continue
+        m = pat.match(p.name)
+        if not m:
+            others.append(p.name)
+            continue
+        k = int(m.group(1))
+        if k in nums:
+            dup.append(k)
+        nums[k] = p
+    missing = [k for k in range(n) if k not in nums]
+    extra = sorted(k for k in nums if k >= n)
+    for k in range(n):
+        p = nums.get(k)
+        if p is None:
+            continue
+        e = check_png(p, w, h)
+        if e:
+            bad.setdefault(e, []).append(k)
+    dec = []
+    if decode:
+        import cv2
+
+        for k in range(n):
+            p = nums.get(k)
+            if p is not None and k not in sum(bad.values(), []):
+                im = cv2.imread(str(p), cv2.IMREAD_UNCHANGED)
+                if im is None or im.shape[0] != h or im.shape[1] != w:
+                    dec.append(k)
+    return dict(
+        sequence=name,
+        frames=len([k for k in nums if k < n]),
+        missing=len(missing),
+        missing_frames=_runs(missing),
+        extra=len(extra) + len(dup) + len(others),
+        extra_detail=";".join(x for x in (f"frames>={n}: {_runs(extra)}" if extra else "", f"duplicates: {_runs(dup)}" if dup else "",
+                                         f"other files: {len(others)} e.g. {others[0]}" if others else "") if x),
+        bad_png=sum(len(v) for v in bad.values()),
+        bad_detail=";".join(f"{e}: {_runs(v)}" for e, v in bad.items()),
+        decode_fail=_runs(dec),
+    )
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("-i", "--input-dir", type=Path, required=True, help="folder that contains one sub-folder per sequence")
+    ap.add_argument("--frames", type=int, default=1000)
+    ap.add_argument("--size", type=int, nargs=2, default=[512, 512], metavar=("W", "H"))
+    ap.add_argument("--level", type=int, default=1)
+    ap.add_argument("--scenes", nargs="+", default=SCENES, help="scenes expected in this folder (for a partial render)")
+    ap.add_argument("--lit", nargs="+", default=["n", "l"], choices=["n", "l"])
+    ap.add_argument("--motions", nargs="+", default=MOTIONS)
+    ap.add_argument("--decode", action="store_true", help="fully decode every PNG with OpenCV (slow)")
+    ap.add_argument("--workers", type=int, default=0, help="0 = all CPU cores")
+    ap.add_argument("--report", type=Path, default=Path("check_report.csv"))
+    a = ap.parse_args(argv)
+
+    if not a.input_dir.is_dir():
+        ap.error(f"{a.input_dir} is not a folder")
+    folders = {p.name: p for p in a.input_dir.iterdir() if p.is_dir()}
+    exp = expected_names(a.scenes, a.level, a.lit, a.motions)
+    expset = set(exp)
+    absent = [s for s in exp if s not in folders]
+    not_in_design = sorted(s for s in folders if exp and s not in expset)
+    todo = [folders[s] for s in (exp if exp else sorted(folders)) if s in folders]
+    w, h = a.size
+    workers = a.workers or mp.cpu_count()
+    print(f"{len(folders)} folders found; design expects {len(exp) if exp else 'n/a'}; checking {len(todo)} with {workers} workers"
+          f"{' (+decode)' if a.decode else ''}", flush=True)
+
+    jobs = [(f, a.frames, w, h, a.decode) for f in todo]
+    rows = []
+    with mp.Pool(workers) as pool:
+        for i, r in enumerate(pool.imap_unordered(check_seq, jobs, chunksize=4), 1):
+            rows.append(r)
+            if i % 200 == 0 or i == len(jobs):
+                print(f"  checked {i}/{len(jobs)}", flush=True)
+
+    problem = [r for r in rows if r["missing"] or r["extra"] or r["bad_png"] or r["decode_fail"]]
+    problem.sort(key=lambda r: r["sequence"])
+    with a.report.open("w", newline="") as fh:
+        cols = ["status", "sequence", "frames", "missing", "missing_frames", "extra", "extra_detail", "bad_png", "bad_detail", "decode_fail"]
+        wr = csv.DictWriter(fh, fieldnames=cols)
+        wr.writeheader()
+        for s in absent:
+            wr.writerow(dict(status="ABSENT", sequence=s, frames=0))
+        for r in problem:
+            fatal = r["missing"] or r["bad_png"] or r["decode_fail"]
+            wr.writerow(dict(status="FATAL" if fatal else "WARN", **r))
+        for s in not_in_design:
+            wr.writerow(dict(status="NOT_IN_DESIGN", sequence=s))
+
+    fatal = [r for r in problem if r["missing"] or r["bad_png"] or r["decode_fail"]]
+    print("\nsummary")
+    print(f"  complete and clean      {len(rows) - len(problem)}")
+    print(f"  ABSENT (not rendered)   {len(absent)}")
+    print(f"  FATAL (missing/corrupt) {len(fatal)}   -> re-render these before blti2.py")
+    print(f"  WARN (extra files) {len(problem) - len(fatal)}")
+    print(f"  NOT_IN_DESIGN folders   {len(not_in_design)}   -> blti2.py would process them too; move them out")
+    for r in fatal[:10]:
+        print(f"    {r['sequence']}: missing {r['missing_frames'] or '-'}  bad {r['bad_detail'] or r['decode_fail'] or '-'}")
+    print(f"report: {a.report.resolve()}")
+    return 0 if not (absent or problem or not_in_design) else 1
+
 
 if __name__ == "__main__":
     sys.exit(main())
