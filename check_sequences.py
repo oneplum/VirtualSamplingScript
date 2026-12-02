@@ -4,7 +4,7 @@ check_sequences.py - completeness / integrity check of the rendered sequences BE
 
 
 Checks per sequence folder (named like temporal.gsc: Volume-level-method-lit-rate-vmethod-subdiv-motion):
-  missing      frame numbers 0..N-1 that are absent             (fatal for blti2)
+  missing      frame numbers 0..N-1 that are absent             (fatal for blti)
   extra        frames >= N, duplicate numbers, files with other names
   truncated    PNG signature / IEND chunk missing, or empty file (cheap, reads 8 + 12 bytes)
   size         width x height in the PNG header != expected     (cheap)

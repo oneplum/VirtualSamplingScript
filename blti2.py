@@ -26,7 +26,6 @@ import sys
 import time
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Any
 
 import cv2
 import numpy as np
@@ -67,12 +66,6 @@ def band_wavelengths(sc: tuple) -> list:
         )
         for k in range(len(sc) - 1)
     ]
-
-
-def _luminance_image(path: Path) -> np.ndarray:
-    rgb = load_rgb_image(path) / 255.0
-    limage = 0.2126 * rgb[..., 0] + 0.7152 * rgb[..., 1] + 0.0722 * rgb[..., 2]
-    return limage
 
 
 def _edge_weights(frame: np.ndarray) -> np.ndarray:

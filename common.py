@@ -9,7 +9,7 @@ import numpy as np
 import polars as pl
 from PIL import Image
 
-from parse_performance_log import ParsedLabel
+from data.quality.parse_performance_log import ParsedLabel
 
 OutputType = Literal["csv", "parquet"]
 
@@ -112,7 +112,7 @@ class QualityImage:
 
 COL_META = {
     "dataset_name": ColMeta(
-        label="Dataset", order=DATASET_ORDER #, values=DATASET_LABELS
+        label="Dataset", order=DATASET_ORDER, values=DATASET_LABELS
     ),
     "level": ColMeta(
         label="Downsamples",

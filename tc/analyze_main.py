@@ -3,21 +3,13 @@
 """
 analyze_main.py - main-experiment analysis for the temporal-coherence thesis (BLTI v2 output -> tables, figures, report.md)
 
-Input : blti2.py output (parquet/csv, one row per sequence x stride x window) and, optionally, psnr_table.csv (psnr_table.py).
+Input : blti.py output (parquet/csv, one row per sequence x stride x window) and, optionally, psnr_table.csv (psnr_table.py).
 Unit of inference = scene (n = 8 per lighting).  Windows / strides / motions only reduce within-scene noise; they are averaged first.
 
 Pipeline
   0 load + validity     windows are dropped for ALL configs of a (scene, lighting, motion, stride) if any config has
                         border_mass_max > --max-border or edge_mass_min < --min-edge (object leaves the frame / no edges),
                         bands with median RMS(S) < --min-rmss are masked.  Nothing is excluded because "there is no effect".
-  ceiling               a band cell (one primary band of one window) is at ceiling when theta >= --ceil-frac * sqrt(3) (0.9 -> 1.56);
-                        a configuration of a scene is CENSORED when >= --ceil-share (50 %) of its primary cells over the primary motions
-                        are at ceiling.  A contrast with a censored side is a lower bound (flag lower_bound); "equivalent" is not
-                        allowed then (-> inconclusive-censored); non-inferiority is not claimed when the variant is censored in a scene
-                        where the baseline is not; both sides censored in every scene -> "saturated".
-  R2 silhouette         sensitivity analysis only: a window is flagged when mean(sil_k, primary bands) >= --sil-flag (0.5) for ANY
-                        configuration of that (scene, lighting, motion, stride, start); steps 2 and 3 are repeated without flagged
-                        windows.  final_verdict = verdict if both agree, otherwise "silhouette-dependent".
   endpoint              E = mean over windows and primary bands (--band-range, default 5-31 px peak wavelength) of log(theta),
                         then mean over the primary motions (--motions).  Lower is better.  Reported as % change = 100*(exp(dE)-1).
   1 scenes              validity table, a-priori groups (optional --groups scene,group), control contrast lin@1 vs lin@15,
@@ -32,7 +24,7 @@ Pipeline
   4 PSNR                (optional) merged at configuration level; trade-off table, Pareto set, metric agreement.
   gate                  motions in the data that are not primary (e.g. trans-x/y): control ratio lin@1/lin@15 in coarse bands ->
                         informative or not (decides whether the remaining translation configs are worth rendering).
-  sensitivity           stride (only if the input holds several strides; the main run is stride 1 only), motion, leave-one-scene-out, leave-one-VOLUME-out and volume-level analysis (scenes of one volume are not
+  sensitivity           stride, motion, leave-one-scene-out, leave-one-VOLUME-out and volume-level analysis (scenes of one volume are not
                         independent: Head1/Head2, ...), per-band profile (exploratory).
 
     python analyze_main.py --blti out_blti --psnr psnr_table.csv --out results
@@ -55,7 +47,6 @@ METHOD_ORDER = ["lin", "quadB", "quadBf", "cubicB", "cubicBf", "cr"]
 VM_ORDER = ["linvs", "crvs", "hermvs", "monhermvs"]
 CFG = ["method", "rate", "vm", "cnt"]
 KEY = ["scene", "lit", "motion", "stride"]
-SQ3 = math.sqrt(3.0)
 
 try:  # exact t quantile if scipy is there, otherwise a table
     from scipy import stats as _st
@@ -130,25 +121,6 @@ def paired_stats(d, delta: float, min_n: int, n_boot: int, rng) -> dict:
         v = "inconclusive"
     r["verdict"] = v
     return r
-
-
-def contrast(var, base, sc, C, cv, cb, args, rng) -> dict:
-    """paired_stats of var - base over scenes sc, then the ceiling rule.  C = censor table of this lighting (scene x CFG, bool),
-    cv / cb = config tuples of variant / baseline."""
-    d = (var - base).reindex(sc)
-    st = paired_stats(d, args.margin, args.min_n, args.boot, rng)
-    used = d.dropna().index
-    fv = getw(C, cv).reindex(used).fillna(False).astype(bool) if C is not None and getw(C, cv) is not None else pd.Series(False, index=used)
-    fb = getw(C, cb).reindex(used).fillna(False).astype(bool) if C is not None and getw(C, cb) is not None else pd.Series(False, index=used)
-    st.update(n_cens_var=int(fv.sum()), n_cens_base=int(fb.sum()), lower_bound=bool((fv | fb).any()),
-              cens_scenes=";".join(used[(fv | fb).to_numpy()]))
-    if len(used) and bool((fv & fb).all()):
-        st["verdict"] = "saturated"
-    elif st["lower_bound"] and st["verdict"] == "equivalent":
-        st["verdict"] = "inconclusive-censored"
-    if bool((fv & ~fb).any()):
-        st["noninferior"] = False
-    return st
 
 
 # ----------------------------------------------------------------------------------------------------------------- loading
@@ -248,46 +220,9 @@ def build_tables(df: pd.DataFrame, args):
 
     Lc = [f"L{k}" for k in range(K)]
     X = pd.concat([d[KEY + CFG].reset_index(drop=True), pd.DataFrame(L, columns=Lc)], axis=1)
-    # ceiling: primary cells (valid, unmasked) at theta >= ceil_frac*sqrt(3)
-    Lp = L[:, prim]
-    X["ceil_n"] = (Lp >= math.log(args.ceil_frac * SQ3)).sum(axis=1)
-    X["cells"] = np.isfinite(Lp).sum(axis=1)
-    # R2: silhouette flag per window, max over all configurations of the window key
-    sil_cols = [f"sil_{k}" for k in prim]
-    if all(c in d.columns for c in sil_cols) and d[sil_cols].notna().any().any():
-        sp = d[sil_cols].mean(axis=1)
-        X["sil_flag"] = (sp.groupby([d[c] for c in wkey]).transform("max") >= args.sil_flag).to_numpy()
-        fl = d.loc[X["sil_flag"].to_numpy()].groupby(KEY)["start_frame"].nunique()
-        val["n_windows_sil_flagged"] = fl.reindex(val.index).fillna(0).astype(int)
-    else:
-        X["sil_flag"] = False
-        val["n_windows_sil_flagged"] = np.nan
-        print("[warn] no sil_* columns: R2 silhouette sensitivity skipped")
-
-    def agg(Y):
-        g = Y.groupby(KEY + CFG)
-        Q = g[Lc].mean()
-        Q["nwin"] = g.size()
-        Q["ceil_n"], Q["cells"] = g["ceil_n"].sum(), g["cells"].sum()
-        return Q
-
-    P = agg(X)
-    P_r2 = agg(X[~X["sil_flag"]]) if X["sil_flag"].any() else None
-    return P, P_r2, val.reset_index(), dict(K=K, sigma0=sigma0, lam=lam, prim=prim, Lc=Lc)
-
-
-def censor_tables(P: pd.DataFrame, stride: int, motions, args):
-    """share of primary cells at ceiling per (scene, lit, config) over the primary motions; censored = share >= ceil_share.
-    Returns (long table, {lit: scene x CFG bool pivot})."""
-    e = P.reset_index()
-    e = e[(e["stride"] == stride) & e["motion"].isin(motions)]
-    g = e.groupby(["scene", "lit"] + CFG).agg(ceil_n=("ceil_n", "sum"), cells=("cells", "sum")).reset_index()
-    g["share_at_ceiling"] = g["ceil_n"] / g["cells"].where(g["cells"] > 0)
-    g["censored"] = g["share_at_ceiling"] >= args.ceil_share
-    g["_c"] = g["censored"].astype(float)
-    C = {lit: gl.pivot_table(index="scene", columns=CFG, values="_c", aggfunc="max") > 0.5 for lit, gl in g.groupby("lit")}
-    g = g.drop(columns="_c")
-    return g, C
+    P = X.groupby(KEY + CFG)[Lc].mean()
+    P["nwin"] = X.groupby(KEY + CFG).size()
+    return P, val.reset_index(), dict(K=K, sigma0=sigma0, lam=lam, prim=prim, Lc=Lc)
 
 
 def endpoint(P: pd.DataFrame, bands, Lc, min_bands) -> pd.Series:
@@ -353,8 +288,7 @@ def step1(W, val, groups, args, out):
     return ctl
 
 
-def step2(W, scenes_by_group, args, rng, C=None):
-    C = C or {}
+def step2(W, scenes_by_group, args, rng):
     rows = []
     for lit, Wl in W.items():
         for gname, sc in scenes_by_group.items():
@@ -366,7 +300,7 @@ def step2(W, scenes_by_group, args, rng, C=None):
                     s = getw(Wl, (m, r, "none", 0))
                     if s is None:
                         continue
-                    st = contrast(s, base, sc, C.get(lit), (m, r, "none", 0), ("lin", r, "none", 0), args, rng)
+                    st = paired_stats((s - base).reindex(sc), args.margin, args.min_n, args.boot, rng)
                     rows.append(dict(lighting=lname(lit), group=gname, rate=r, method=m,
                                      confirmatory=bool(r == args.lo_rate and m in args.confirm_methods), **st))
     t = pd.DataFrame(rows)
@@ -389,8 +323,7 @@ def retained(t2, args) -> dict:
     return out
 
 
-def step3(W, scenes_by_group, keep, args, rng, C=None):
-    C = C or {}
+def step3(W, scenes_by_group, keep, args, rng):
     rows, rank_rows = [], []
     ln_up = math.log(1 + args.margin)
     for lit, Wl in W.items():
@@ -407,17 +340,15 @@ def step3(W, scenes_by_group, keep, args, rng, C=None):
                         vs = getw(Wl, (m, args.lo_rate, vm, cnt))
                         if vs is None:
                             continue
-                        cvs, clo, chi = (m, args.lo_rate, vm, cnt), (m, args.lo_rate, "none", 0), (m, args.hi_rate, "none", 0)
-                        s1 = contrast(vs, v1, sc, C.get(lit), cvs, clo, args, rng)
+                        s1 = paired_stats((vs - v1).reindex(sc), args.margin, args.min_n, args.boot, rng)
                         row = dict(lighting=lname(lit), group=gname, method=m, vm=vm, cnt=cnt, n=s1["n"],
                                    pct_vs_lo=s1["pct"], lo_ci_lo=s1["ci_lo"], lo_ci_hi=s1["ci_hi"], lo_wins=s1["wins"],
                                    lo_losses=s1["losses"], lo_sign_p=s1["sign_p"], lo_verdict=s1["verdict"],
-                                   lo_lower_bound=s1["lower_bound"], lo_cens_scenes=s1["cens_scenes"], anchor_gap_pct=gap_pct)
+                                   anchor_gap_pct=gap_pct)
                         if v15 is not None:
-                            s15 = contrast(vs, v15, sc, C.get(lit), cvs, chi, args, rng)
+                            s15 = paired_stats((vs - v15).reindex(sc), args.margin, args.min_n, args.boot, rng)
                             row.update(pct_vs_hi=s15["pct"], hi_ci_lo=s15["ci_lo"], hi_ci_hi=s15["ci_hi"],
-                                       hi_verdict=s15["verdict"], noninferior_to_hi=s15["noninferior"],
-                                       hi_lower_bound=s15["lower_bound"], hi_cens_scenes=s15["cens_scenes"])
+                                       hi_verdict=s15["verdict"], noninferior_to_hi=s15["noninferior"])
                             g_ = gap.reindex(sc)
                             elig = g_ > ln_up
                             gc = ((v1 - vs).reindex(sc) / g_)[elig].dropna()
@@ -479,8 +410,7 @@ def gate(P, E_all, info, val, args, out):
 def sensitivity(P, E_all, info, scenes, args, rng, out):
     # stride
     rows = []
-    strides = sorted(set(E_all.index.get_level_values("stride")))
-    for s in (strides if len(strides) > 1 else []):          # main run: stride 1 only -> nothing to compare
+    for s in sorted(set(E_all.index.get_level_values("stride"))):
         Ws = wide(E_all, s, args.motions)
         a = step2(Ws, {"all": scenes}, argparse.Namespace(**{**vars(args), "step2_rates": [args.lo_rate]}), rng)
         if not a.empty:
@@ -838,18 +768,6 @@ def write_report(ctx, out):
              f"{int((v.n_windows_dropped > 0).sum())} with dropped windows (border/edge criteria).\n")
     if len(bad):
         s.append(md(bad.head(30), ["scene", "lit", "motion", "stride", "n_windows", "n_windows_dropped", "n_valid_primary_bands", "endpoint_ok"]))
-    if "n_windows_sil_flagged" in v.columns and v["n_windows_sil_flagged"].notna().any():
-        fl = v[v.n_windows_sil_flagged > 0]
-        s.append(f"\nR2 silhouette flag (sensitivity only, threshold {a.sil_flag}): {int(fl.n_windows_sil_flagged.sum())} flagged windows in "
-                 f"{len(fl)} cells.\n")
-        if len(fl):
-            s.append(md(fl, ["scene", "lit", "motion", "n_windows", "n_windows_sil_flagged"]))
-    ce = ctx["ceil"]
-    s.append(f"\n## Ceiling\nA configuration is censored when >= {100 * a.ceil_share:.0f} % of its primary cells have theta >= "
-             f"{a.ceil_frac} x sqrt(3) = {a.ceil_frac * SQ3:.2f}. {int(ce.censored.sum())} of {len(ce)} (scene, lighting, config) are censored.\n")
-    if ce.censored.any():
-        s.append(md(ce[ce.censored].sort_values(["scene", "lighting", "share_at_ceiling"], ascending=[True, True, False]).head(60),
-                    ["scene", "lighting", "config", "share_at_ceiling"], {"share_at_ceiling": "{:.2f}"}))
     s.append("\n## 1 Scenes\n")
     ctl = ctx["ctl"]
     if not ctl.empty:
@@ -860,13 +778,12 @@ def write_report(ctx, out):
     t2 = ctx["t2"]
     t2a = t2[t2.group == "all"] if not t2.empty else t2
     for lit in ("unlit", "lit"):
-        q = t2a[t2a.lighting == lit] if "lighting" in t2a.columns else t2a.iloc[0:0]
+        q = t2a[t2a.lighting == lit]
         if q.empty:
             continue
         s.append(f"### {lit}\n")
-        cols = ["rate", "method", "n", "pct", "ci_lo", "ci_hi", "wins", "losses", "sign_p", "holm_p", "verdict", "pct_r2", "verdict_r2",
-                "final_verdict", "n_cens_var", "n_cens_base", "confirmatory"]
-        s.append(md(q, [c for c in cols if c in q.columns], {"sign_p": "{:.3f}", "holm_p": "{:.3f}"}))
+        s.append(md(q, ["rate", "method", "n", "pct", "ci_lo", "ci_hi", "wins", "losses", "sign_p", "holm_p", "verdict", "confirmatory"],
+                    {"sign_p": "{:.3f}", "holm_p": "{:.3f}"}))
         s.append(f"Retained for step 3 (non-inferior to lin at rate {a.retention_rate}): {', '.join(ctx['keep'].get(lit, []))}\n")
     s.append("\n## 3 Virtual sampling\n")
     t3 = ctx["t3"]
@@ -876,8 +793,7 @@ def write_report(ctx, out):
         if q.empty:
             continue
         s.append(f"### {lit}\n")
-        cols = ["method", "vm", "cnt", "n", "pct_vs_lo", "lo_ci_lo", "lo_ci_hi", "lo_final_verdict", "lo_lower_bound", "pct_vs_hi",
-                "hi_final_verdict", "anchor_gap_pct", "gap_closure_median", "n_gap_scenes"]
+        cols = ["method", "vm", "cnt", "n", "pct_vs_lo", "lo_ci_lo", "lo_ci_hi", "lo_verdict", "pct_vs_hi", "hi_verdict", "anchor_gap_pct", "gap_closure_median", "n_gap_scenes"]
         cols = [c for c in cols if c in q.columns]
         s.append(md(q, cols, {"gap_closure_median": "{:.2f}"}))
     s.append("\n## Translation / non-primary motions (gate)\n")
@@ -899,7 +815,7 @@ def run(args) -> int:
     out.mkdir(parents=True, exist_ok=True)
     rng = np.random.default_rng(args.seed)
     df = normalize(read_tables(args.blti))
-    P, P_r2, val, info = build_tables(df, args)
+    P, val, info = build_tables(df, args)
     E_all = endpoint(P, info["prim"], info["Lc"], args.min_bands)
     val.to_csv(out / "step0_validity.csv", index=False)
     W = wide(E_all, args.stride, args.motions)
@@ -911,40 +827,10 @@ def run(args) -> int:
         g = pd.read_csv(args.groups)
         for name, gg in g.groupby("group"):
             groups[str(name)] = [s for s in gg["scene"] if s in scenes]
-    ceil, C = censor_tables(P, args.stride, args.motions, args)
-    ceil["lighting"] = ceil["lit"].map(lname)
-    ceil["config"] = [cfg_label(*x) for x in ceil[CFG].itertuples(index=False)]
-    ceil.drop(columns="lit").to_csv(out / "ceiling_by_config.csv", index=False, float_format="%.4f")
     ctl = step1(W, val, groups, args, out)
-    t2 = step2(W, groups, args, rng, C)
+    t2 = step2(W, groups, args, rng)
     keep = retained(t2, args) if args.retained is None else {"unlit": args.retained, "lit": args.retained}
-    t3, rank = step3(W, groups, keep, args, rng, C)
-    # R2 silhouette sensitivity: same steps without flagged windows (same retained methods)
-    if not t2.empty:
-        t2["final_verdict"] = t2["verdict"]
-    if not t3.empty:
-        t3["lo_final_verdict"] = t3["lo_verdict"]
-        if "hi_verdict" in t3.columns:
-            t3["hi_final_verdict"] = t3["hi_verdict"]
-    if P_r2 is not None:
-        E_r2 = endpoint(P_r2, info["prim"], info["Lc"], args.min_bands)
-        W_r2 = wide(E_r2, args.stride, args.motions)
-        _, C_r2 = censor_tables(P_r2, args.stride, args.motions, args)
-        t2r = step2(W_r2, groups, args, np.random.default_rng(args.seed), C_r2)
-        t3r, _ = step3(W_r2, groups, keep, args, np.random.default_rng(args.seed), C_r2)
-        k2 = ["lighting", "group", "rate", "method"]
-        if not t2r.empty:
-            t2r.to_csv(out / "sens_r2_step2.csv", index=False, float_format="%.4f")
-            t2 = t2.merge(t2r[k2 + ["pct", "verdict"]].rename(columns={"pct": "pct_r2", "verdict": "verdict_r2"}), on=k2, how="left")
-            t2["final_verdict"] = np.where(t2["verdict_r2"].isna() | (t2["verdict"] == t2["verdict_r2"]), t2["verdict"], "silhouette-dependent")
-        if not t3r.empty and not t3.empty:
-            t3r.to_csv(out / "sens_r2_step3.csv", index=False, float_format="%.4f")
-            k3 = ["lighting", "group", "method", "vm", "cnt"]
-            cols = [c for c in ("pct_vs_lo", "lo_verdict", "hi_verdict") if c in t3r.columns]
-            t3 = t3.merge(t3r[k3 + cols].rename(columns={c: c + "_r2" for c in cols}), on=k3, how="left")
-            for side in [x for x in ("lo", "hi") if f"{x}_verdict_r2" in t3.columns]:
-                a_, b_ = t3[f"{side}_verdict"], t3[f"{side}_verdict_r2"]
-                t3[f"{side}_final_verdict"] = np.where(b_.isna() | (a_ == b_), a_, "silhouette-dependent")
+    t3, rank = step3(W, groups, keep, args, rng)
     gt = gate(P, E_all, info, val, args, out)
     ss, sm, loo, prof = sensitivity(P, E_all, info, scenes, args, rng, out)
     for name, t in (("step2_true_vs_lin", t2), ("step3_vs", t3), ("step3_vs_type_ranking", rank)):
@@ -955,7 +841,7 @@ def run(args) -> int:
                                                       "sigma0": info["sigma0"], "band_wavelength_px": info["lam"].round(3).tolist(),
                                                       "primary_bands": info["prim"]}, indent=1, default=str))
     ctx = dict(args=args, W=W, scenes=scenes, val=val, ctl=ctl, t2=t2, t3=t3, keep=keep, gate=gt, info=info, loo=loo,
-               prof=prof, sens_stride=ss, ceil=ceil)
+               prof=prof, sens_stride=ss)
     if args.psnr:
         r4 = step4(long_values(E_all, args.stride, args.motions), load_psnr(args.psnr, args.level), args, out)
         if r4 is not None:
@@ -968,10 +854,7 @@ def run(args) -> int:
     if not t2.empty:
         q = t2[(t2.group == "all") & (t2.rate == args.retention_rate)]
         print(f"\nstep 2 at rate {args.retention_rate} (change of theta vs lin):")
-        print(q[["lighting", "method", "n", "pct", "ci_lo", "ci_hi", "wins", "losses", "holm_p", "verdict", "final_verdict"]].round(2).to_string(index=False))
-    nc = ceil[ceil.censored]
-    print(f"\ncensored (scene, lighting, config): {len(nc)} of {len(ceil)}"
-          + (f"  e.g. {'; '.join((nc.scene + ' ' + nc.lighting + ' ' + nc.config).head(8))}" if len(nc) else ""))
+        print(q[["lighting", "method", "n", "pct", "ci_lo", "ci_hi", "wins", "losses", "holm_p", "verdict"]].round(2).to_string(index=False))
     print("\nretained for step 3:", keep)
     if not gt.empty:
         print("\ngate (non-primary motions):")
@@ -987,10 +870,7 @@ def parse_args(argv=None):
     ap.add_argument("--out", default="results")
     ap.add_argument("--sigma0", type=float, default=None, help="select sigma0 if the input holds several")
     ap.add_argument("--level", type=int, default=1)
-    ap.add_argument("--stride", type=int, default=1, help="primary stride (frozen design: 1 = 0.36 deg; other strides only if present)")
-    ap.add_argument("--ceil-frac", type=float, default=0.9, help="a primary band cell is at ceiling when theta >= ceil_frac*sqrt(3)")
-    ap.add_argument("--ceil-share", type=float, default=0.5, help="a (scene, lighting, config) is censored at this share of cells at ceiling")
-    ap.add_argument("--sil-flag", type=float, default=0.5, help="R2: window flagged when mean primary-band sil >= this (sensitivity only)")
+    ap.add_argument("--stride", type=int, default=1, help="primary stride (1 = nominal step; 2, 4 are sensitivity)")
     ap.add_argument("--motions", nargs="+", default=["rot-x", "rot-y", "rot-diag"], help="primary motions (averaged per scene)")
     ap.add_argument("--band-range", nargs=2, type=float, default=[5.0, 31.0], metavar=("LO", "HI"), help="primary bands: peak wavelength range in px")
     ap.add_argument("--min-bands", type=int, default=4, help="valid primary bands needed for an endpoint")
@@ -1064,12 +944,10 @@ def make_synthetic(root: Path, seed=7):
                                        virtual_sampling_method=vm, virtual_samples=cnt, trans_type=motion.split("-")[0],
                                        trans_axis=motion.split("-")[1], sigma0=0.5, stride=stride, window_len=100,
                                        start_frame=a, n_centers=98, edge_mass_mean=0.2, edge_mass_min=0.15, border_mass_max=bm)
-                            silv = 0.9 if (scene == "ML2" and not lit and motion == "rot-x" and a >= 500 and m == "lin" and r == 1) else 0.0
                             for k in range(K):
                                 row[f"blti_{k}"] = th[k]
                                 row[f"rmsr_{k}"] = th[k] * rmss[k]
                                 row[f"rmss_{k}"] = rmss[k]
-                                row[f"sil_{k}"] = silv
                             rows.append(row)
     d = pd.DataFrame(rows)
     (root / "blti").mkdir(parents=True, exist_ok=True)
@@ -1126,30 +1004,6 @@ def selftest() -> int:
         vl = pd.read_csv(res / "sens_volume_level.csv")
         chk.append(("volume-level outputs (4 volumes)", len(lv) > 0 and int(vl.n_volumes.iloc[0]) == 4 and int(lv.n_volumes.iloc[0]) == 4))
         chk.append(("cr never flips sign when a volume is left out", not bool(lv[lv.method == "cr"].sign_flips.any())))
-        # R2: flag of one config (lin@1) removes the window for all configs of that window key (stride 1: 5 windows >= 500)
-        f = val[(val.scene == "ML2") & ~val.lit & (val.motion == "rot-x") & (val.stride == 1)]
-        chk.append(("R2 flags 5 ML2-unlit rot-x windows", int(f.n_windows_sil_flagged.iloc[0]) == 5))
-        chk.append(("R2 outputs + final_verdict", (res / "sens_r2_step2.csv").exists() and "final_verdict" in t2.columns
-                    and set(t2.final_verdict.dropna()) <= set(t2.verdict.dropna()) | {"silhouette-dependent"}))
-        ce = pd.read_csv(res / "ceiling_by_config.csv")
-        chk.append(("ceiling table complete, nothing censored in synthetic", len(ce) > 0 and not ce.censored.any()))
-        # censoring rule on a hand-made contrast
-        sc = [f"s{i}" for i in range(8)]
-        cfg_v, cfg_b = ("cr", 1, "none", 0), ("lin", 1, "none", 0)
-        cols = pd.MultiIndex.from_tuples([cfg_v, cfg_b], names=CFG)
-        ns = argparse.Namespace(margin=0.10, min_n=5, boot=200)
-        rg = np.random.default_rng(0)
-        eq_v, eq_b = pd.Series(np.log(1.6) + np.linspace(-0.01, 0.01, 8), index=sc), pd.Series(np.log(1.6), index=sc)
-        C0 = pd.DataFrame(False, index=sc, columns=cols)
-        C1 = C0.copy(); C1.loc["s0", cfg_b] = True
-        C2 = C0.copy(); C2.loc["s0", cfg_v] = True
-        C3 = pd.DataFrame(True, index=sc, columns=cols)
-        chk.append(("censor: no censoring -> equivalent", contrast(eq_v, eq_b, sc, C0, cfg_v, cfg_b, ns, rg)["verdict"] == "equivalent"))
-        r1 = contrast(eq_v, eq_b, sc, C1, cfg_v, cfg_b, ns, rg)
-        chk.append(("censor: base censored -> inconclusive-censored, lower bound", r1["verdict"] == "inconclusive-censored" and r1["lower_bound"] and r1["noninferior"]))
-        r2 = contrast(eq_v, eq_b, sc, C2, cfg_v, cfg_b, ns, rg)
-        chk.append(("censor: variant censored -> not non-inferior", not r2["noninferior"] and r2["n_cens_var"] == 1))
-        chk.append(("censor: both censored everywhere -> saturated", contrast(eq_v, eq_b, sc, C3, cfg_v, cfg_b, ns, rg)["verdict"] == "saturated"))
         bad = [n for n, ok in chk if not ok]
         for n, ok in chk:
             print(("PASS " if ok else "FAIL ") + n)
