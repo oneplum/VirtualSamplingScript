@@ -21,21 +21,27 @@ Mapping to the current data (folder names parsed with common.parse_name):
   Level-0 references come from baseline.gsc (rate 8, same naming). The analytic reference may be named
   with virtual method "n" or "0" (baseline.gsc currently writes "0"); both are accepted.
 
-Output: psnr_per_view.csv (one row per configuration and view) and psnr_config.csv (mean, std, count per
+I/O: one thread reads all PNGs in sorted order (each reference sequence once per group of targets),
+a process pool decodes and compares. On a hard disk this is limited by reading, not by computing.
+
+Output (per motion, in <out>/<motion>/): psnr_per_view.csv (one row per configuration and view) and psnr_config.csv (mean, std, count per
 configuration, same keys as the BLTI tables).
 
     python psnr_main.py --images D:/data/main/images --refs <baseline_output> --out D:/data/main/psnr
+    python psnr_main.py ... --motion rot-y rot-x rot-diag trans-x trans-y   (serially, one subfolder each)
     python psnr_main.py --images D:/data/main/images --only vs --out D:/data/main/psnr   (no references needed)
 """
 from __future__ import annotations
 
 import argparse
 import csv
+import io
 import math
 import statistics
 import sys
+import time
 from collections import defaultdict
-from concurrent.futures import ProcessPoolExecutor
+from concurrent.futures import FIRST_COMPLETED, ProcessPoolExecutor, wait
 from pathlib import Path
 
 import numpy as np
@@ -44,11 +50,6 @@ from PIL import Image
 from common import METHOD_ORDER, parse_name
 
 MOTIONS = ("rot-x", "rot-y", "rot-diag", "trans-x", "trans-y")
-
-
-def load_rgb(path: Path) -> np.ndarray:
-    with Image.open(path) as image:
-        return np.asarray(image.convert("RGB"), dtype=np.float64)
 
 
 def psnr(reference: np.ndarray, target: np.ndarray) -> float:
@@ -144,21 +145,80 @@ def build_jobs(targets, refs, args, log):
     return jobs
 
 
-def run_job(job_and_frames):
-    (key, target, refs, desc), frames = job_and_frames
-    rows, problems = [], []
+def read_frames(seq: dict, frames) -> list[bytes | None]:
+    """Raw PNG bytes of the given frames of one sequence, read in order (None if missing)."""
+    out = []
     for fr in frames:
-        tp = frame_path(target, fr)
-        rps = [frame_path(r, fr) for r in refs]
-        missing = [p for p in [tp] + rps if not p.exists()]
-        if missing:
-            problems.append(f"missing frame {missing[0]}")
+        p = frame_path(seq, fr)
+        try:
+            out.append(p.read_bytes())
+        except FileNotFoundError:
+            out.append(None)
+    return out
+
+
+def decode(data: bytes) -> np.ndarray:
+    with Image.open(io.BytesIO(data)) as image:
+        return np.asarray(image.convert("RGB"), dtype=np.float64)
+
+
+def run_task(task):
+    """Decode and compare one target sequence against its reference(s); runs in a worker process."""
+    key, desc, target_name, frames, target_bytes, ref_bytes = task
+    rows, problems = [], []
+    for i, fr in enumerate(frames):
+        tb = target_bytes[i]
+        rbs = [rb[i] for rb in ref_bytes]
+        if tb is None or any(rb is None for rb in rbs):
+            problems.append(f"missing frame {fr} for {target_name}")
             continue
-        t = load_rgb(tp)
-        vals = [psnr(load_rgb(rp), t) for rp in rps]
+        t = decode(tb)
+        vals = [psnr(decode(rb), t) for rb in rbs]
         rows.append(dict(**key, reference=desc, reference_count=len(vals), view=fr,
                          psnr_db=statistics.fmean(vals)))
     return rows, problems
+
+
+def run_jobs(jobs, frames, workers, warnings):
+    """Read all files from one thread in disk-friendly order, compute in a process pool.
+
+    Jobs are sorted by reference so that each reference sequence is read once and shared by all
+    targets that use it (e.g. 16 virtual-sampling configurations per reference)."""
+    jobs = sorted(jobs, key=lambda j: (tuple(str(r["path"]) for r in j[2]), str(j[1]["path"])))
+    rows, pending, ref_cache = [], set(), {}
+    done = 0
+
+    def collect(block):
+        nonlocal done
+        finished, rest = wait(pending, return_when=FIRST_COMPLETED) if block else (
+            {f for f in pending if f.done()}, None)
+        for f in finished:
+            r, p = f.result()
+            rows.extend(r)
+            warnings.extend(p)
+            pending.discard(f)
+            done += 1
+            if done % 50 == 0:
+                print(f"  {done}/{len(jobs)}", flush=True)
+
+    with ProcessPoolExecutor(workers) as ex:
+        for key, target, refs, desc in jobs:
+            ref_keys = [str(r["path"]) for r in refs]
+            for r, k in zip(refs, ref_keys):
+                if k not in ref_cache:
+                    ref_cache[k] = read_frames(r, frames)
+            for k in list(ref_cache):  # keep only the references of the current group
+                if k not in ref_keys:
+                    del ref_cache[k]
+            task = (key, desc, target["path"].name, frames, read_frames(target, frames),
+                    [ref_cache[k] for k in ref_keys])
+            pending.add(ex.submit(run_task, task))
+            while len(pending) >= 2 * workers:
+                collect(block=True)
+            collect(block=False)
+        while pending:
+            collect(block=True)
+    return rows
 
 
 def main() -> int:
@@ -166,7 +226,8 @@ def main() -> int:
     ap.add_argument("--images", type=Path, required=True, help="folder with the level-1 sequences (scene subfolders allowed)")
     ap.add_argument("--refs", type=Path, default=None, help="folder with the level-0 rate-8 sequences of baseline.gsc")
     ap.add_argument("--out", type=Path, required=True)
-    ap.add_argument("--motion", default="rot-y", choices=MOTIONS)
+    ap.add_argument("--motion", nargs="+", default=["rot-y"], choices=MOTIONS,
+                    help="processed one after another; results go to <out>/<motion>/ (rot-y = original evaluation)")
     ap.add_argument("--frame-step", type=int, default=10, help="10 = the 100 views of the original evaluation")
     ap.add_argument("--frames", type=int, default=1000)
     ap.add_argument("--level", type=int, default=1)
@@ -179,44 +240,46 @@ def main() -> int:
     ap.add_argument("--datasets", nargs="+", default=None)
     ap.add_argument("--workers", type=int, default=8)
     args = ap.parse_args()
+    status = 0
+    for motion in args.motion:
+        status |= run_motion(args, motion, args.out / motion)
+    return status
 
+
+def run_motion(args, motion: str, out: Path) -> int:
+    t0 = time.time()
     warnings = []
     log = lambda m: warnings.append(m)
-    targets = find_sequences(args.images, args.motion)
-    refs = find_sequences(args.refs, args.motion) if args.refs else []
+    targets = find_sequences(args.images, motion)
+    refs = find_sequences(args.refs, motion) if args.refs else []
     if args.datasets:
         targets = [s for s in targets if s["dataset"] in args.datasets]
         refs = [s for s in refs if s["dataset"] in args.datasets]
-    print(f"{len(targets)} target sequences, {len(refs)} reference sequences ({args.motion})", flush=True)
+    print(f"[{motion}] {len(targets)} target sequences, {len(refs)} reference sequences", flush=True)
     jobs = build_jobs(targets, refs, args, log)
     frames = list(range(0, args.frames, args.frame_step))
-    print(f"{len(jobs)} configurations x {len(frames)} views", flush=True)
+    print(f"[{motion}] {len(jobs)} configurations x {len(frames)} views", flush=True)
 
-    args.out.mkdir(parents=True, exist_ok=True)
-    rows = []
-    with ProcessPoolExecutor(args.workers) as ex:
-        for i, (r, p) in enumerate(ex.map(run_job, [(j, frames) for j in jobs], chunksize=1)):
-            rows += r
-            warnings += p
-            if (i + 1) % 50 == 0:
-                print(f"  {i + 1}/{len(jobs)}", flush=True)
+    out.mkdir(parents=True, exist_ok=True)
+    rows = run_jobs(jobs, frames, args.workers, warnings)
 
     if not rows:
-        print("no rows", file=sys.stderr)
+        print(f"[{motion}] no rows", file=sys.stderr)
         for w in warnings[:20]:
             print("Warning:", w, file=sys.stderr)
         return 1
     fields = list(rows[0])
-    with (args.out / "psnr_per_view.csv").open("w", newline="", encoding="utf-8") as fh:
+    keys = [k for k in fields if k not in ("view", "psnr_db", "reference_count")]
+    rows.sort(key=lambda r: (tuple(str(r[k]) for k in keys), r["view"]))  # completion order is arbitrary
+    with (out / "psnr_per_view.csv").open("w", newline="", encoding="utf-8") as fh:
         w = csv.DictWriter(fh, fieldnames=fields)
         w.writeheader()
         w.writerows(rows)
 
     groups = defaultdict(list)
-    keys = [k for k in fields if k not in ("view", "psnr_db", "reference_count")]
     for r in rows:
         groups[tuple(r[k] for k in keys)].append(r["psnr_db"])
-    with (args.out / "psnr_config.csv").open("w", newline="", encoding="utf-8") as fh:
+    with (out / "psnr_config.csv").open("w", newline="", encoding="utf-8") as fh:
         w = csv.writer(fh)
         w.writerow(keys + ["view_count", "n_inf", "mean_psnr_db", "stddev_psnr_db"])
         for k, v in sorted(groups.items(), key=lambda kv: tuple(map(str, kv[0]))):
@@ -224,9 +287,10 @@ def main() -> int:
             mean = statistics.fmean(v) if len(fin) == len(v) else float("inf")
             sd = statistics.pstdev(v) if len(fin) == len(v) and len(v) > 1 else 0.0
             w.writerow(list(k) + [len(v), len(v) - len(fin), round(mean, 4), round(sd, 4)])
-    (args.out / "psnr_warnings.txt").write_text("\n".join(warnings), encoding="utf-8")
-    (args.out / "psnr_run.txt").write_text(" ".join(sys.argv), encoding="utf-8")
-    print(f"wrote {len(rows)} rows, {len(groups)} configurations, {len(warnings)} warnings -> {args.out}")
+    (out / "psnr_warnings.txt").write_text("\n".join(warnings), encoding="utf-8")
+    (out / "psnr_run.txt").write_text(" ".join(sys.argv), encoding="utf-8")
+    print(f"[{motion}] wrote {len(rows)} rows, {len(groups)} configurations, {len(warnings)} warnings "
+          f"-> {out} ({(time.time() - t0) / 60:.1f} min)", flush=True)
     return 0
 
 
