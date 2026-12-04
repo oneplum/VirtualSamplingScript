@@ -9,7 +9,6 @@ import numpy as np
 import polars as pl
 from PIL import Image
 
-from data.quality.parse_performance_log import ParsedLabel
 
 OutputType = Literal["csv", "parquet"]
 
@@ -91,6 +90,19 @@ class ColMeta:
             return [val for val in self.order if val in curr]
         return sorted(curr)
 
+@dataclass
+class ParsedLabel:
+    dataset_name: str
+    image_kind: str
+    level: int | None
+    method: str
+    lighting_enabled: bool
+    virtual_sampling_method: str | None
+    virtual_samples: int | None
+    rotation: int
+    baseline_source: str | None
+    baseline_variant: str | None
+    true_samples: int | None
 
 @dataclass
 class QualityImage:
