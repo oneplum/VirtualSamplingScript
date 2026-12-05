@@ -14,7 +14,7 @@ set frames 100
 set rotInc 3.6
 set transInc -0.01
 # 0 Head1, 1 Head2, 2 Tree1, 3 Tree2, 4 Aneurism1, 5 Aneurism2, 6 Sphere (skipped), 7 ML1, 8 ML2
-set volStart 0
+set volStart 2
 set volCount 7
 set litStart 2
 set litCount 2
@@ -31,8 +31,8 @@ set vmCount 1
 set rateStart 4
 set rateCount 1
 # 0 rot-x, 1 rot-y, 2 rot-diag, 3 trans-x, 4 trans-y, 5 trans-z
-set motionStart 0
-set motionCount 5
+set motionStart 3
+set motionCount 2
 
 # volname-level-method-lighting-rate-vmethod-subdiv-transforms-axis[-r]
 repeat $volCount as volume
@@ -343,7 +343,8 @@ repeat $volCount as volume
                                 setdir $outputdir/$seqname
                                 addtranslation 0.5 0 0
                                 repeat $frames as r
-                                    screenshot $seqname-$r.$fileformat
+                                    set fr $r * $frameStep
+                                    screenshot $seqname-$fr.$fileformat
                                     addtranslation $transInc 0 0
                                 endrepeat
                             endif
@@ -354,7 +355,8 @@ repeat $volCount as volume
                                 setdir $outputdir/$seqname
                                 addtranslation 0 0.5 0
                                 repeat $frames as r
-                                    screenshot $seqname-$r.$fileformat
+                                    set fr $r * $frameStep
+                                    screenshot $seqname-$fr.$fileformat
                                     addtranslation 0 $transInc 0
                                 endrepeat
                             endif
@@ -368,7 +370,8 @@ repeat $volCount as volume
                                     setdir $outputdir/$seqname
                                     addtranslation 0 0 0.5
                                     repeat $frames as r
-                                        screenshot $seqname-$r.$fileformat
+                                        set fr $r * $frameStep
+                                        screenshot $seqname-$fr.$fileformat
                                         addtranslation 0 0 $transInc
                                     endrepeat
                                 endif
