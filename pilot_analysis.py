@@ -9,8 +9,15 @@ method (Catmull-Rom, B-splines, virtual sampling) enters the pilot, so no decisi
 Fixed by design (not decided here): sigma0 0.5, K 9, bands 1-8, windows of 100 frames, border 16 px, window validity
 and hard-edge rules, ceiling rule.
 
-Decided here: the render step for rotation and for translation, among 1, 2 and 5 times the rendered step
-(0.36 / 0.72 / 1.8 deg per frame; 0.001 / 0.002 / 0.005 per frame).
+Decided here
+  render step       for rotation and for translation, among 1, 2 and 5 times the rendered step
+                    (0.36 / 0.72 / 1.8 deg per frame; 0.001 / 0.002 / 0.005 per frame).
+  translation gate  per scene, lighting, translation motion and band, at the rendered step (ten windows): BLTI is
+                    applicable to the translation if the known contrast shows rate 15 more stable in >= 9 of the 10
+                    windows (gate "pass"); otherwise "fail"; cells that are excluded, insufficient or saturated cannot
+                    be evaluated. The main analysis reads this table (translation_gate.csv) and reports translation
+                    results only in the cells that pass. It is a check of the measurement with the known contrast,
+                    not a comparison of methods.
 
 Analysis unit and verdicts (the same as in the main analysis)
   score    per scene, lighting, motion, band: mean over the windows of log(theta_rate15 / theta_rate1), paired within
@@ -67,6 +74,7 @@ MAX_BORDER, MIN_EDGE = 0.5, 0.002                      # window validity (image-
 MAX_HARDEDGE = 0.03                                    # scene exclusion: median share of edge weight on hard boundaries
 N_DRAW = 500                                           # random window subsets per k (sequence-count check)
 ELIGIBLE = ("better", "worse")
+GATE_K = 9                                             # translation gate: rate 15 better in >= 9 of 10 windows
 
 
 def n_windows(stride):
@@ -147,6 +155,7 @@ def cells(df, excl_set):
             rows.append(dict(scene=sc, lighting=lt, motion=mo, stride=int(st), band=k,
                              projection="orthographic" if sc in ORTHO else "perspective",
                              n_windows=len(good), windows_same_sign=int((np.sign(d) == np.sign(score)).sum()) if len(d) else 0,
+                             windows_better=int((d < 0).sum()),
                              score_log=score, score_pct=float(100 * (np.exp(score) - 1)) if len(d) else np.nan,
                              sd_log=float(d.std(ddof=1)) if len(d) > 1 else np.nan,
                              ceiling_share_rate1=sat_lo, ceiling_share_rate15=sat_hi, status=status))
@@ -181,6 +190,15 @@ def choose_step(C):
         out[fam] = dict(stride=int(chosen), step=round(chosen * STEP_UNIT[fam][0], 6), unit=STEP_UNIT[fam][1],
                         common_cells=len(common), share_at_least_as_strong={int(s): share[s] for s in strides})
     return out, pd.DataFrame(rows)
+
+
+def translation_gate(C):
+    """per scene, lighting, translation motion and band at stride 1 (the rendered step, ten windows)."""
+    g = C[(C.stride == 1) & C.motion.isin(TRANS)].copy()
+    g["gate"] = np.where(g.status.isin(ELIGIBLE), np.where(g.windows_better >= GATE_K, "pass", "fail"), g.status)
+    cols = ["scene", "lighting", "motion", "band", "projection", "n_windows", "windows_better", "score_log",
+            "ceiling_share_rate1", "ceiling_share_rate15", "gate"]
+    return g[cols].sort_values(["lighting", "motion", "scene", "band"]).reset_index(drop=True)
 
 
 def scene_counts(C):
@@ -282,12 +300,17 @@ def run(a):
     excl_set = set(map(tuple, he.loc[he.excluded, ["scene", "lit"]].to_numpy()))
     C = cells(df, excl_set)
     steps, stab = choose_step(C)
+    if steps.get("translation", {}).get("stride", 1) != 1:
+        print("warning: translation step > rendered step; the gate below is computed at the rendered step and has to be "
+              "computed again on renders at the chosen step")
+    gate = translation_gate(C)
     counts = scene_counts(C)
     resamp = window_resampling(df, C, rng)
     strides = sorted(int(s) for s in C.stride.unique())
     motion = image_motion(a.renders, strides) if a.renders else pd.DataFrame()
 
-    for name, t in (("cells", C), ("step_comparison", stab), ("scene_counts", counts), ("validity_dropped", dropped),
+    for name, t in (("cells", C), ("step_comparison", stab), ("translation_gate", gate), ("scene_counts", counts),
+                    ("validity_dropped", dropped),
                     ("scene_hardedge", he), ("window_resampling", resamp), ("image_motion", motion)):
         if t is not None and not t.empty:
             t.to_csv(out / f"{name}.csv", index=False, float_format="%.4f")
@@ -299,6 +322,9 @@ def run(a):
         excluded_scene_lighting=sorted(f"{s} {l}" for s, l in excl_set),
         hardedge_threshold=MAX_HARDEDGE, hardedge_same_result_between=he_range,
         dropped_windows=dropped.to_dict("records"),
+        translation_gate=dict(file="translation_gate.csv", rule=f"rate 15 better in >= {GATE_K} of {n_windows(1)} windows",
+                              counts={f"{lt} {pj}": gs.to_dict() for (lt, pj), gs in
+                                      gate.groupby(["lighting", "projection"]).gate.value_counts().groupby(level=[0, 1])}),
         rules=dict(STEP_SHARE=STEP_SHARE, CEIL=CEIL, CEIL_SHARE=CEIL_SHARE, MAX_BORDER=MAX_BORDER, MIN_EDGE=MIN_EDGE,
                    MAX_HARDEDGE=MAX_HARDEDGE))
     (out / "decisions.json").write_text(_dumps(dec), encoding="utf-8")
@@ -314,6 +340,8 @@ def run(a):
           "Known contrast: Trilinear rate 15 vs rate 1 (score < 0: rate 15 more stable). Unit: scene; verdict = sign of the score.", "",
           "## Decisions", "```", _dumps(dec), "```", "",
           "## Step: known contrast per stride (cells eligible at every stride)", tbl(stab), "",
+          "## Translation gate (scene x band cells per lighting, motion and projection; file translation_gate.csv)",
+          tbl(gate.groupby(["lighting", "motion", "projection", "gate"]).size().unstack("gate", fill_value=0).reset_index()), "",
           "## Validity", f"Scene exclusion (median hard-edge share >= {MAX_HARDEDGE}):", tbl(he),
           "Windows removed by the validity rule:", tbl(dropped), "",
           "## Known contrast at stride 1, rotations (score in percent, median over the three axes; rows scene, columns band)",
@@ -369,7 +397,14 @@ def _run_synthetic(stride_factor):
             run(argparse.Namespace(blti=[d], renders=None, out=str(Path(d) / "out"), seed=1))
         dec = json.loads((Path(d) / "out" / "decisions.json").read_text())
         C = pd.read_csv(Path(d) / "out" / "cells.csv")
+        G = pd.read_csv(Path(d) / "out" / "translation_gate.csv")
+    gp = Path(tempfile.gettempdir()) / "pilot_selftest_gate.csv"
+    G.to_csv(gp, index=False)
+    _LAST_GATE[:] = [gp]
     return dec, C
+
+
+_LAST_GATE = []
 
 
 def selftest():
@@ -389,6 +424,12 @@ def selftest():
          and C.groupby("stride").n_windows.max().to_dict() == {1: 10, 2: 5, 5: 2}),
         ("effect shrinks with the stride -> stride 1 for rotation", dec["render_step"]["rotation"]["stride"] == 1),
     ]
+    G = pd.read_csv(_LAST_GATE[0]) if _LAST_GATE else pd.DataFrame()
+    # unlit translations have no effect: a cell passes by chance with probability P(>= 9 of 10) = 11/1024 (about 1 %)
+    gu = G[(G.lighting == "unlit") & G.gate.isin(["pass", "fail"])]
+    checks += [("translation gate: lit passes, unlit fails except chance passes (<= 5 %)",
+                not G.empty and set(G[(G.lighting == "lit") & ~G.gate.isin(["saturated"])].gate) == {"pass"}
+                and len(gu) > 0 and (gu.gate == "pass").mean() <= 0.05)]
     dec2, _ = _run_synthetic({1: 1.0, 2: 1.3, 5: 1.6})          # effect grows with the stride
     checks += [("effect grows with the stride -> stride 5 for rotation and translation",
                 dec2["render_step"]["rotation"]["stride"] == 5 and dec2["render_step"]["translation"]["stride"] == 5),

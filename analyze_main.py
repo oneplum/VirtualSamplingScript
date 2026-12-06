@@ -9,10 +9,18 @@ Design (experiment_design.md)
              theta_baseline), paired within each window. Negative = the configuration is more stable. The number of
              windows with the same sign and the SD over the windows are reported with it (descriptive).
   verdict    the sign of the score: better (score < 0) or worse (score > 0); tie if exactly 0.
-  scenes     counts over the eight scenes per comparison, lighting, motion and band; descriptive, no test across scenes,
-             no scene averages, no margin. Without a true difference each scene's sign is close to a coin flip, so
-             counts near 4:4 are expected by chance.
-  motions    rot-x, rot-y, rot-diag, trans-x, trans-y, each reported on its own.
+  scenes     per comparison, lighting, motion and band: counts over the eight scenes, and the mean score over the scenes
+             with a verdict (mean of log ratios = geometric mean of the theta ratios), with the smallest and largest
+             scene score. Both are reported; the counts show whether the mean hides scenes with the opposite sign.
+             Descriptive, no test across scenes, no margin. Without a true difference each scene's sign is close to a
+             coin flip, so counts near 4:4 are expected by chance.
+  motions    rot-x, rot-y, rot-diag, trans-x, trans-y, each reported on its own, in three stages:
+               1 rot-y, the main line: the static quality study of Hrycak et al. renders the same 100 directions about
+                 the y axis, so temporal and static quality can be compared on identical views;
+               2 rot-x and rot-diag: do the rot-y verdicts depend on the rotation axis?
+               3 trans-x and trans-y (cells that pass the translation gate): do they hold for translation?
+             Stages 2 and 3 report, per comparison, lighting, motion and band, the number of scenes whose verdict has the
+             same sign as with rot-y (agreement_with_roty.csv).
 
 Comparisons
   ts         true sampling: method m (cr, quadB, quadBf, cubicB, cubicBf) at rate r vs Trilinear at the same rate,
@@ -26,16 +34,16 @@ Validity (image-based, never from BLTI values)
   window     a window is removed for every configuration of a scene, lighting and motion if, in any configuration,
              edge_mass_min < 0.002 (blank frame) or border_mass_max > 0.5 (most edge weight in the 16 px border).
              A cell with a removed window no longer covers the whole orbit: status "insufficient".
-  scene      a (scene, lighting) is excluded if the median hardedge_wmass_mean over all its sequences is >= 0.03
-             (flat-colour silhouettes); the range of thresholds that gives the same exclusion is reported.
+  scene      excluded (scene, lighting) pairs are frozen by the pilot (decisions.json, excluded_scene_lighting:
+             flat-colour silhouettes by the hard-edge rule) and taken over as they are.
   ceiling    a window is at the ceiling at theta >= 0.9 sqrt(3); a cell is "saturated" if >= 50 % of the windows of
              the configuration or of the baseline are at the ceiling.
-  translation gate, per scene, lighting, translation motion and band: the known contrast Trilinear rate 15 vs rate 1
-             must show rate 15 more stable in >= 9 of the 10 windows (a check of the measurement, not a comparison of
-             methods). Translation cells whose gate fails or cannot be evaluated are "not_applicable".
+  translation gate, frozen by the pilot (translation_gate.csv): per scene, lighting, translation
+             motion and band, the known contrast Trilinear rate 15 vs rate 1 shows rate 15 more stable in >= 9 of the
+             10 windows. The table is taken over as it is; translation cells whose gate did not pass are "not_applicable".
   Status order: excluded, insufficient, not_applicable, saturated, better / worse / tie.
 
-    python analyze_main.py --blti D:/data/main/blti D:/data/trans/blti --out results
+    python analyze_main.py --blti D:/data/main/blti D:/data/trans/blti --pilot D:/data/pilot/pilot_report --out results
     python analyze_main.py --selftest
 """
 
@@ -64,7 +72,6 @@ WIN_FRAMES = 100
 CEIL = 0.9 * math.sqrt(3)
 CEIL_SHARE = 0.5
 MAX_BORDER, MIN_EDGE = 0.5, 0.002
-MAX_HARDEDGE = 0.03
 GATE_K = 9
 STATUSES = ["better", "worse", "tie", "saturated", "not_applicable", "insufficient", "excluded"]
 
@@ -130,17 +137,24 @@ def read_tables(paths):
 
 # ------------------------------------------------------------------------------------------------ validity
 def validity(df):
+    """window rule: a window is removed for every configuration if it is invalid in any configuration."""
     key = ["scene", "lit", "motion", "start_frame"]
     bad = (df["edge_mass_min"] < MIN_EDGE) | (df["border_mass_max"] > MAX_BORDER)
     badw = bad.groupby([df[k] for k in key]).any()
     dropped = badw[badw].reset_index()[key]
     dropped_cells = set(map(tuple, dropped[["scene", "lit", "motion"]].drop_duplicates().to_numpy()))
-    he = df.groupby(["scene", "lit"])["hardedge_wmass_mean"].median().rename("hardedge_median").reset_index()
-    he["excluded"] = he.hardedge_median >= MAX_HARDEDGE
-    keep, ex = he[~he.excluded].hardedge_median, he[he.excluded].hardedge_median
-    he_range = [float(keep.max()) if len(keep) else 0.0, float(ex.min()) if len(ex) else float("inf")]
-    excl = set(map(tuple, he.loc[he.excluded, ["scene", "lit"]].to_numpy()))
-    return dropped, dropped_cells, he, he_range, excl
+    return dropped, dropped_cells
+
+
+def load_pilot_exclusion(pilot):
+    dec = json.loads((Path(pilot) / "decisions.json").read_text(encoding="utf-8"))
+    excl = set()
+    for x in dec["excluded_scene_lighting"]:
+        sc, lt = x.rsplit(" ", 1)
+        if lt not in ("lit", "unlit"):
+            raise SystemExit(f"pilot decisions.json: cannot read excluded entry {x!r}")
+        excl.add((sc, lt))
+    return excl
 
 
 # ------------------------------------------------------------------------------------------------ cells
@@ -170,16 +184,9 @@ def contrast_cells(T, config, baseline):
     return pd.concat(out, ignore_index=True) if out else pd.DataFrame()
 
 
-def gate_table(T, excl, dropped_cells):
-    g = contrast_cells(T, GATE["config"], GATE["baseline"])
-    g = g[g.motion.isin(TRANS)].copy()
-    g["projection"] = np.where(g.scene.isin(ORTHO), "orthographic", "perspective")
-    sat = np.maximum(g.ceiling_share_config, g.ceiling_share_baseline) >= CEIL_SHARE
-    ex = [(s, l) in excl for s, l in zip(g.scene, g.lit)]
-    ins = [(s, l, m) in dropped_cells for s, l, m in zip(g.scene, g.lit, g.motion)]
-    g["gate"] = np.select([ex, ins, sat, g.windows_better >= GATE_K], ["excluded", "insufficient", "saturated", "pass"],
-                          default="fail")
-    return g
+def load_gate(path):
+    """translation gate table of the pilot, taken over as it is."""
+    return pd.read_csv(path).rename(columns={"lighting": "lit"})
 
 
 def status_of(C, excl, dropped_cells, gate):
@@ -238,7 +245,26 @@ def scene_counts(C):
     for s in STATUSES:
         if s not in t:
             t[s] = 0
-    return t[STATUSES].reset_index()
+    t = t[STATUSES]
+    v = C[C.status.isin(["better", "worse", "tie"])].groupby(key)["score_log"]
+    m = pd.DataFrame({"n_scenes_mean": v.size(), "mean_log": v.mean(), "min_log": v.min(), "max_log": v.max()})
+    for c in ("mean", "min", "max"):
+        m[f"{c}_pct"] = 100 * (np.exp(m[f"{c}_log"]) - 1)
+    return t.join(m, how="left").reset_index()
+
+
+def agreement_with_roty(C):
+    """per comparison, lighting, motion (not rot-y) and band: scenes whose verdict has the same / the opposite sign as
+    with rot-y (only scenes with a better/worse verdict in both motions)."""
+    v = C[C.status.isin(["better", "worse"])]
+    key = ["family", "label", "method", "rate", "vmethod", "count", "lighting", "scene", "band"]
+    y = v[v.motion == "rot-y"].set_index(key)["status"].rename("roty")
+    o = v[v.motion != "rot-y"].join(y, on=key, how="inner")
+    o["same"] = o.status == o.roty
+    g = o.groupby(key[:-2] + ["motion", "band"])["same"].agg(same="sum", n="size").reset_index()
+    g["same"] = g["same"].astype(int)
+    g["opposite"] = g.n - g.same
+    return g.drop(columns="n")
 
 
 # ------------------------------------------------------------------------------------------------ report
@@ -263,7 +289,7 @@ def compact(N, family, motions):
         return pd.DataFrame()
 
     def cell(r):
-        s = f"{r.better}:{r.worse}"
+        s = f"{r.better}:{r.worse}" + (f" {r.mean_pct:+.0f}%" if r.n_scenes_mean == r.n_scenes_mean and r.n_scenes_mean > 0 else "")
         extra = "".join(f" {lab}{getattr(r, col)}" for col, lab in (("saturated", "s"), ("not_applicable", "n"),
                                                                     ("insufficient", "i"), ("tie", "t")) if getattr(r, col))
         return s + extra
@@ -276,24 +302,49 @@ def compact(N, family, motions):
     return w.sort_values(["o", "lighting", "motion"]).drop(columns="o")
 
 
-def write_report(out, dec, N, gate, he, dropped):
+def compact_agreement(A, family, motions):
+    t = A[(A.family == family) & A.motion.isin(motions)].copy()
+    if t.empty:
+        return pd.DataFrame()
+    t["cell"] = t.same.astype(str) + ":" + t.opposite.astype(str)
+    w = t.pivot_table(index=["label", "lighting", "motion"], columns="band", values="cell", aggfunc="first")
+    w.columns = [f"b{c}" for c in w.columns]
+    order = {lab: i for i, lab in enumerate(c["label"] for c in comparisons())}
+    w = w.reset_index()
+    w["o"] = w.label.map(order)
+    return w.sort_values(["o", "lighting", "motion"]).drop(columns="o")
+
+
+def write_report(out, dec, N, A, gate, dropped):
     def tbl(t):
         if t is None or t.empty:
             return "(none)"
         return "```\n" + t.to_string(index=False, float_format=lambda x: f"{x:.3f}") + "\n```"
     gs = gate.groupby(["lit", "motion", "projection", "gate"]).size().unstack("gate", fill_value=0).reset_index()
+    gs = gs.rename(columns={"lit": "lighting"})
     md = ["# Main analysis (BLTI), scene by scene", "",
           "Score: mean over the ten windows of log(theta_config / theta_baseline); verdict = sign (better = more stable). "
-          "Cells: better:worse over the scenes; s saturated, n not applicable (translation gate), i insufficient, t tie. "
+          "Cells: better:worse over the scenes, then the mean score over those scenes (geometric mean of the ratios, percent); "
+          "s saturated, n not applicable (translation gate), i insufficient, t tie. Min/max per scene in scene_counts.csv. "
           "Without a true difference, counts near 4:4 are expected by chance.", "",
           "## Settings and validity", "```", _dumps(dec), "```",
-          "Scene exclusion (median hard-edge share):", tbl(he), "Removed windows:", tbl(dropped), "",
-          "## Translation gate (scene x band cells per lighting, motion and projection)", tbl(gs), ""]
-    for fam, title in (("ts", "True sampling vs Trilinear at the same rate"),
-                       ("vs_anchor", "Rate 1 vs rate 15, same method (anchor for virtual sampling)"),
-                       ("vs", "Virtual sampling (rate 1) vs the same method at rate 15")):
-        for mname, mot in (("rotation", ROT), ("translation", TRANS)):
-            md += [f"## {title}: {mname}", tbl(compact(N, fam, mot)), ""]
+          "Removed windows:", tbl(dropped), "",
+          "## Translation gate from the pilot (scene x band cells per lighting, motion and projection)", tbl(gs), ""]
+    fams = (("ts", "True sampling vs Trilinear at the same rate"),
+            ("vs_anchor", "Rate 1 vs rate 15, same method (anchor for virtual sampling)"),
+            ("vs", "Virtual sampling (rate 1) vs the same method at rate 15"))
+    md += ["# Stage 1: rotation about y (main line; the views of the static quality study)", ""]
+    for fam, title in fams:
+        md += [f"## {title}: rot-y", tbl(compact(N, fam, ["rot-y"])), ""]
+    md += ["# Stage 2: rotation about x and the diagonal", ""]
+    for fam, title in fams:
+        md += [f"## {title}: rot-x, rot-diag", tbl(compact(N, fam, ["rot-x", "rot-diag"])),
+               "Agreement with rot-y (scenes with the same : the opposite sign):",
+               tbl(compact_agreement(A, fam, ["rot-x", "rot-diag"])), ""]
+    md += ["# Stage 3: translation (cells that pass the translation gate)", ""]
+    for fam, title in fams:
+        md += [f"## {title}: translation", tbl(compact(N, fam, TRANS)),
+               "Agreement with rot-y (scenes with the same : the opposite sign):", tbl(compact_agreement(A, fam, TRANS)), ""]
     (out / "report.md").write_text("\n".join(md) + "\n", encoding="utf-8")
 
 
@@ -302,24 +353,25 @@ def run(a):
     out = Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
     df = read_tables(a.blti)
-    dropped, dropped_cells, he, he_range, excl = validity(df)
+    dropped, dropped_cells = validity(df)
+    excl = load_pilot_exclusion(a.pilot)
     T = theta_tables(df)
-    gate = gate_table(T, excl, dropped_cells)
+    gate = load_gate(Path(a.pilot) / "translation_gate.csv")
     C = all_cells(T, excl, dropped_cells, gate)
     N = scene_counts(C)
-    for name, t in (("cells", C), ("scene_counts", N), ("translation_gate", gate), ("scene_hardedge", he),
+    A = agreement_with_roty(C)
+    for name, t in (("cells", C), ("scene_counts", N), ("agreement_with_roty", A), ("translation_gate", gate),
                     ("validity_dropped", dropped)):
         t.to_csv(out / f"{name}.csv", index=False, float_format="%.5f")
-    dec = dict(blti=[str(p) for p in a.blti], scenes=sorted(df.scene.unique()), configurations=int(df.cfg.nunique()),
-               bands=BANDS, windows=N_WIN, excluded_scene_lighting=sorted(f"{s} {l}" for s, l in excl),
-               hardedge_threshold=MAX_HARDEDGE, hardedge_same_result_between=he_range,
+    dec = dict(blti=[str(p) for p in a.blti], pilot=str(a.pilot), scenes=sorted(df.scene.unique()), configurations=int(df.cfg.nunique()),
+               bands=BANDS, windows=N_WIN, excluded_scene_lighting_from_pilot=sorted(f"{s} {l}" for s, l in excl),
                insufficient_scene_lighting_motion=sorted(" ".join(x) for x in dropped_cells),
                status_totals=C.status.value_counts().to_dict(),
                rules=dict(CEIL=CEIL, CEIL_SHARE=CEIL_SHARE, MAX_BORDER=MAX_BORDER, MIN_EDGE=MIN_EDGE,
-                          MAX_HARDEDGE=MAX_HARDEDGE, GATE_K=GATE_K))
+                          GATE_K=GATE_K))
     (out / "run_config.json").write_text(_dumps(dec), encoding="utf-8")
-    write_report(out, dec, N, gate, he, dropped)
-    print(_dumps({k: dec[k] for k in ("excluded_scene_lighting", "hardedge_same_result_between",
+    write_report(out, dec, N, A, gate, dropped)
+    print(_dumps({k: dec[k] for k in ("excluded_scene_lighting_from_pilot",
                                       "insufficient_scene_lighting_motion", "status_totals")}))
     print("written to", out)
     return 0
@@ -364,24 +416,54 @@ def _synthetic(seed=5):
     return pd.DataFrame(rows)
 
 
+def _gate_like_pilot(T, excl, dropped_cells):
+    """selftest helper: the pilot's gate rule applied to synthetic data."""
+    g = contrast_cells(T, GATE["config"], GATE["baseline"])
+    g = g[g.motion.isin(TRANS)].copy()
+    g["projection"] = np.where(g.scene.isin(ORTHO), "orthographic", "perspective")
+    sat = np.maximum(g.ceiling_share_config, g.ceiling_share_baseline) >= CEIL_SHARE
+    ex = [(s, l) in excl for s, l in zip(g.scene, g.lit)]
+    ins = [(s, l, m) in dropped_cells for s, l, m in zip(g.scene, g.lit, g.motion)]
+    g["gate"] = np.select([ex, ins, sat, g.windows_better >= GATE_K], ["excluded", "insufficient", "saturated", "pass"],
+                          default="fail")
+    return g.rename(columns={"lit": "lighting"})
+
+
 def selftest():
     import contextlib
     import io
     import tempfile
     with tempfile.TemporaryDirectory() as d:
-        _synthetic().to_parquet(Path(d) / "blti.parquet")
+        bd = Path(d) / "blti"
+        bd.mkdir()
+        _synthetic().to_parquet(bd / "blti.parquet")
+        # a pilot folder: exclusion list and gate table, built from the Trilinear rate-1/15 sequences of the same data
         with contextlib.redirect_stdout(io.StringIO()):
-            run(argparse.Namespace(blti=[d], out=str(Path(d) / "out")))
+            df = read_tables([bd])
+        _, dc = validity(df)
+        ex = {("Tree1", "unlit")}
+        pd_ok = Path(d) / "pilot"
+        pd_ok.mkdir()
+        (pd_ok / "decisions.json").write_text(json.dumps({"excluded_scene_lighting": ["Tree1 unlit"]}), encoding="utf-8")
+        _gate_like_pilot(theta_tables(df), ex, dc).to_csv(pd_ok / "translation_gate.csv", index=False)
+        with contextlib.redirect_stdout(io.StringIO()):
+            run(argparse.Namespace(blti=[bd], pilot=str(pd_ok), out=str(Path(d) / "out")))
+        A = pd.read_csv(Path(d) / "out" / "agreement_with_roty.csv")
+        Ns = pd.read_csv(Path(d) / "out" / "scene_counts.csv")
         C = pd.read_csv(Path(d) / "out" / "cells.csv")
         dec = json.loads((Path(d) / "out" / "run_config.json").read_text())
         G = pd.read_csv(Path(d) / "out" / "translation_gate.csv")
+    Nq = Ns[(Ns.family == "ts") & (Ns.method == "quadB") & (Ns.n_scenes_mean > 0)]
     valid = C[C.status.isin(["better", "worse"])]
     q = valid[(valid.family == "ts") & (valid.method == "quadB")]
     cr = valid[(valid.family == "ts") & (valid.method == "cr")]
     h12 = valid[(valid.family == "vs") & (valid.vmethod == "hermvs") & (valid["count"] == 12)]
     l1 = valid[(valid.family == "vs") & (valid.vmethod == "linvs") & (valid["count"] == 1)]
     checks = [
-        ("Tree1 unlit excluded", dec["excluded_scene_lighting"] == ["Tree1 unlit"]),
+        ("pilot exclusion taken over: Tree1 unlit excluded in every comparison",
+         dec["excluded_scene_lighting_from_pilot"] == ["Tree1 unlit"]
+         and (C[(C.scene == "Tree1") & (C.lighting == "unlit")].status == "excluded").all()
+         and not (C[~((C.scene == "Tree1") & (C.lighting == "unlit"))].status == "excluded").any()),
         ("blank window -> Head2 lit rot-y insufficient for every comparison",
          (C[(C.scene == "Head2") & (C.lighting == "lit") & (C.motion == "rot-y")].status == "insufficient").all()),
         ("Aneurism1 lit: comparisons involving rate 1 without virtual sampling saturated",
@@ -398,6 +480,11 @@ def selftest():
         ("hermvs x12 removes the whole gap", len(h12) > 0 and abs(h12.gap_removed.median() - 1) < 0.1),
         ("linvs x1 removes a quarter of the gap", len(l1) > 0 and abs(l1.gap_removed.median() - 0.25) < 0.1),
         ("bands 1-8, ten windows", sorted(C.band.unique()) == BANDS and C.n_windows.max() == N_WIN),
+        ("scene mean of quadB vs lin about -20 % with min <= mean <= max",
+         len(Nq) > 0 and abs(Nq.mean_pct.median() + 20) < 2 and (Nq.min_pct <= Nq.mean_pct).all() and (Nq.mean_pct <= Nq.max_pct).all()),
+        ("quadB vs lin: trans-x agrees with rot-y in every scene with a verdict in both",
+         len(A[(A.family == "ts") & (A.method == "quadB")]) > 0
+         and (A[(A.family == "ts") & (A.method == "quadB")].opposite == 0).all()),
         ("json handles numpy scalars and inf",
          _dumps({"a": np.int64(2), "b": [np.float64(1.5), float("inf")]}) == json.dumps({"a": 2, "b": [1.5, None]}, indent=1)),
     ]
@@ -409,13 +496,14 @@ def selftest():
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--blti", nargs="+", help="blti.py output directories (rotation and translation)")
+    ap.add_argument("--pilot", help="pilot_analysis.py output folder (decisions.json, translation_gate.csv)")
     ap.add_argument("--out", default="results")
     ap.add_argument("--selftest", action="store_true")
     a = ap.parse_args(argv)
     if a.selftest:
         return selftest()
-    if not a.blti:
-        ap.error("--blti is required")
+    if not a.blti or not a.pilot:
+        ap.error("--blti and --pilot are required")
     return run(a)
 
 
