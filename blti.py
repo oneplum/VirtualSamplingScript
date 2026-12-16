@@ -1,5 +1,4 @@
 #!/usr/bin/env python3
-
 """
 input: directory path of sequences
 output: csv or parquet
@@ -32,13 +31,21 @@ import numpy as np
 
 from common import load_rgb_image, parse_name, warn, write_to_file
 
+_CFG = None
+
+SEQ_RE = re.compile(r"-(rot|trans)-(x|y|z|diag)$")
+
 PATTERN = "*.png"
 BLTI_ALPHA = 2**0.5
 BLTI_P = 95.0
 BLTI_GAMMA = 2.0
 BLTI_EPS = 1e-6
-SEQ_RE = re.compile(r"-(rot|trans)-(x|y|z|diag)$")
 
+FLAT_STD = 0.004
+FLAT_MIN_AREA = 300
+HARD_DIL = 5
+HARD_STEP = 0.2
+WHITE_MIN = 0.99
 
 @dataclass
 class Cfg:
@@ -54,18 +61,17 @@ class Cfg:
     sil: bool = True
 
 
-def scales(sigma0: float, K: int) -> tuple:
-    return tuple(sigma0 * (BLTI_ALPHA**k) for k in range(K + 1))
+def _compute_bands(frame: np.ndarray, sc: tuple) -> list[np.ndarray]:
+    bands: list[np.ndarray] = []
 
+    curr = cv2.GaussianBlur(frame, (0, 0), sigmaX=sc[0])
 
-def band_wavelengths(sc: tuple) -> list:
-    return [
-        math.pi
-        * math.sqrt(
-            2 * (sc[k + 1] ** 2 - sc[k] ** 2) / math.log(sc[k + 1] ** 2 / sc[k] ** 2)
-        )
-        for k in range(len(sc) - 1)
-    ]
+    for sigma in sc[1:]:
+        next = cv2.GaussianBlur(frame, (0, 0), sigmaX=sigma)
+        bands.append(curr - next)
+        curr = next
+
+    return bands
 
 
 def _edge_weights(frame: np.ndarray) -> np.ndarray:
@@ -90,30 +96,7 @@ def _weighted_rms(weight: np.ndarray, X: np.ndarray) -> float:
     return float(np.sqrt(np.sum(weight * X**2) / sum_weight))
 
 
-def _compute_bands(frame: np.ndarray, sc: tuple) -> list[np.ndarray]:
-    bands: list[np.ndarray] = []
-
-    curr = cv2.GaussianBlur(frame, (0, 0), sigmaX=sc[0])
-
-    for sigma in sc[1:]:
-        next = cv2.GaussianBlur(frame, (0, 0), sigmaX=sigma)
-        bands.append(curr - next)
-        curr = next
-
-    return bands
-
-
-# --- diagnostics (not part of BLTI; written next to it so that windows can be screened without looking at theta) ---------------
-FLAT_STD = 0.004        # a pixel is "flat" if the luminance std in its 7x7 neighbourhood is below this
-FLAT_MIN_AREA = 300     # a flat colour class counts only if it covers at least this many flat pixels
-HARD_DIL = 5            # two flat classes closer than ~2*HARD_DIL px are treated as separated by a hard edge
-HARD_STEP = 0.2         # ... and the luminance range in a 5x5 neighbourhood must be at least this (a step, not a smooth gradient)
-WHITE_MIN = 0.99        # "white" = all channels at least this
-
-
 def _hard_edge_zone(rgb: np.ndarray, lum: np.ndarray):
-    """pixels within ~3 px of a boundary between two different FLAT colour regions (e.g. white volume face against the background).
-    Returns (zone, flat). Content edges inside textured regions are not part of the zone."""
     mu = cv2.blur(lum, (7, 7))
     flat = np.sqrt(np.maximum(cv2.blur(lum * lum, (7, 7)) - mu * mu, 0.0)) < FLAT_STD
     q = np.round(rgb * 15).astype(np.int32)
@@ -160,67 +143,10 @@ def _load(path: Path, sc: tuple, border: int, sil: bool = True):
 
 
 def _share(weight: np.ndarray, zone: np.ndarray, X: np.ndarray) -> float:
-    """share of the weighted energy sum(w X^2) that lies in the hard-edge zone (same unweighted fallback as _weighted_rms)."""
     if np.sum(weight) < BLTI_EPS:
         weight = np.ones_like(X)
     tot = float(np.sum(weight * X ** 2))
     return float(np.sum(weight[zone] * X[zone] ** 2) / tot) if tot > 0 else 0.0
-
-
-def compute_blti(frame_paths: list, cfg: Cfg, window_idxs: list | None = None):
-    vals = {}
-    fstat = {}
-    if window_idxs is None:
-        window_idxs = range(len(frame_paths))
-
-    if len(window_idxs) != cfg.window:
-        return vals, fstat
-
-    if window_idxs[-1] >= len(frame_paths):
-        return vals, fstat
-
-    def load(i):
-        bands, w, em, bm, zone, diag = _load(frame_paths[window_idxs[i]], cfg.sc, cfg.border, cfg.sil)
-        fstat[window_idxs[i]] = (em, bm, diag)
-        return bands, w, zone
-
-    bands_p, _, _ = load(0)
-    bands_c, w, zone = load(1)
-
-    for t in range(1, cfg.window - 1):
-        bands_n, w_n, zone_n = load(t + 1)
-        th = np.empty(cfg.K)
-        rr = np.empty(cfg.K)
-        rs = np.empty(cfg.K)
-        sil = np.empty(cfg.K)
-        for k in range(cfg.K):
-            R = bands_c[k] - 0.5 * (bands_p[k] + bands_n[k])
-            S = 0.5 * (bands_n[k] - bands_p[k])
-            rr[k] = _weighted_rms(w, R)
-            rs[k] = _weighted_rms(w, S)
-            th[k] = rr[k] / max(rs[k], BLTI_EPS)
-            sil[k] = _share(w, zone, R) if zone is not None else np.nan
-        vals[window_idxs[t]] = (th, rr, rs, sil)
-        bands_p = bands_c
-        bands_c = bands_n
-        w = w_n
-        zone = zone_n
-
-    return vals, fstat
-
-
-def compute_sequence(path: Path, cfg: Cfg):
-    frame_paths = sorted(
-        path.glob(PATTERN), key=lambda x: int(x.stem.rsplit("-", 1)[-1])
-    )
-    N = len(frame_paths)
-    if N < cfg.window:
-        return path.name, [], [], f"window must be >= {cfg.window}"
-
-    try:
-        return _compute_sequence(path, cfg, frame_paths, N)
-    except Exception as exc:  # noqa: BLE001
-        return path.name, [], [], f"{type(exc).__name__}: {exc}"
 
 
 def _compute_sequence(path, cfg, frame_paths, N):
@@ -294,6 +220,36 @@ def _compute_sequence(path, cfg, frame_paths, N):
     return path.name, rows, frows, ""
 
 
+def _init_worker(cfg):
+    global _CFG
+    _CFG = cfg
+    cv2.setNumThreads(1)
+
+
+def _run_one(p: Path, cfg: Cfg):
+    t = time.perf_counter()
+    name, rows, frows, err = compute_sequence(p, cfg)
+    return name, rows, frows, err, time.perf_counter() - t
+
+
+def _run_in_worker(p: Path):
+    return _run_one(p, _CFG)
+
+
+def scales(sigma0: float, K: int) -> tuple:
+    return tuple(sigma0 * (BLTI_ALPHA**k) for k in range(K + 1))
+
+
+def band_wavelengths(sc: tuple) -> list:
+    return [
+        math.pi
+        * math.sqrt(
+            2 * (sc[k + 1] ** 2 - sc[k] ** 2) / math.log(sc[k + 1] ** 2 / sc[k] ** 2)
+        )
+        for k in range(len(sc) - 1)
+    ]
+
+
 def load_sequences(root: Path) -> list:
     # seq
     if SEQ_RE.search(root.name):
@@ -314,6 +270,62 @@ def load_sequences(root: Path) -> list:
     return sorted(out, key=lambda p: p.name)
 
 
+def compute_sequence(path: Path, cfg: Cfg):
+    frame_paths = sorted(
+        path.glob(PATTERN), key=lambda x: int(x.stem.rsplit("-", 1)[-1])
+    )
+    N = len(frame_paths)
+    if N < cfg.window:
+        return path.name, [], [], f"window must be >= {cfg.window}"
+
+    try:
+        return _compute_sequence(path, cfg, frame_paths, N)
+    except Exception as exc:  # noqa: BLE001
+        return path.name, [], [], f"{type(exc).__name__}: {exc}"
+
+
+def compute_blti(frame_paths: list, cfg: Cfg, window_idxs: list | None = None):
+    vals = {}
+    fstat = {}
+    if window_idxs is None:
+        window_idxs = range(len(frame_paths))
+
+    if len(window_idxs) != cfg.window:
+        return vals, fstat
+
+    if window_idxs[-1] >= len(frame_paths):
+        return vals, fstat
+
+    def load(i):
+        bands, w, em, bm, zone, diag = _load(frame_paths[window_idxs[i]], cfg.sc, cfg.border, cfg.sil)
+        fstat[window_idxs[i]] = (em, bm, diag)
+        return bands, w, zone
+
+    bands_p, _, _ = load(0)
+    bands_c, w, zone = load(1)
+
+    for t in range(1, cfg.window - 1):
+        bands_n, w_n, zone_n = load(t + 1)
+        th = np.empty(cfg.K)
+        rr = np.empty(cfg.K)
+        rs = np.empty(cfg.K)
+        sil = np.empty(cfg.K)
+        for k in range(cfg.K):
+            R = bands_c[k] - 0.5 * (bands_p[k] + bands_n[k])
+            S = 0.5 * (bands_n[k] - bands_p[k])
+            rr[k] = _weighted_rms(w, R)
+            rs[k] = _weighted_rms(w, S)
+            th[k] = rr[k] / max(rs[k], BLTI_EPS)
+            sil[k] = _share(w, zone, R) if zone is not None else np.nan
+        vals[window_idxs[t]] = (th, rr, rs, sil)
+        bands_p = bands_c
+        bands_c = bands_n
+        w = w_n
+        zone = zone_n
+
+    return vals, fstat
+
+
 def selftest() -> int:
     rng = np.random.default_rng(0)
     img = rng.random((128, 128))
@@ -332,100 +344,55 @@ def selftest() -> int:
 
 
 def build_argument_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(description="Strided / windowed BLTI.")
-    p.add_argument("-i", "--input-dir", type=Path)
-    p.add_argument("-o", "--output-dir", type=Path, default=Path("temporal_data"))
-    p.add_argument("--output-format", choices=("parquet", "csv"), default="parquet")
-    p.add_argument("--sigma0", type=float, default=0.5)
-    p.add_argument("--K", type=int, default=9)
-    p.add_argument("--strides", type=int, nargs="+", default=[1, 2, 4])
-    p.add_argument("--start", type=int, default=0)
-    p.add_argument(
-        "--window",
-        type=int,
-        default=100,
-        help="frames per sub-sequence (of the strided sequence)",
-    )
-    p.add_argument(
-        "--hop",
-        type=int,
-        default=100,
-        help="distance between window starts, in original frames",
-    )
-    p.add_argument("--border", type=int, default=16)
-    p.add_argument(
-        "--per-frame",
-        action="store_true",
-        help="also write per-centre-frame values (large)",
-    )
-    p.add_argument(
-        "--batch-size", type=int, default=20, help="sequences per output file (a file is written after every batch)"
-    )
-    p.add_argument(
-        "--workers",
-        type=int,
-        default=1,
-        help="sequences processed in parallel (0 = all CPU cores). Each worker is single-threaded.",
-    )
-    p.add_argument(
-        "--no-sil",
-        action="store_true",
-        help="skip the hard-edge diagnostics (flat_frac, hardedge_*, sil_* = NaN); about 35%% faster",
-    )
-    p.add_argument(
-        "--resume",
-        action="store_true",
-        help="continue an interrupted run in the same output dir (skips sequences listed in done_sequences.txt; settings must match)",
-    )
-    p.add_argument("--limit", type=int, default=0, help="only process the first N sequences (quick test / timing)")
-    p.add_argument("--selftest", action="store_true")
-    return p
-
-
-_CFG = None
-
-
-def _init_worker(cfg):
-    global _CFG
-    _CFG = cfg
-    cv2.setNumThreads(1)  # parallelism is across sequences; OpenCV threads would only oversubscribe the CPU
-
-
-def _run_one(p: Path, cfg: Cfg):
-    t = time.perf_counter()
-    name, rows, frows, err = compute_sequence(p, cfg)
-    return name, rows, frows, err, time.perf_counter() - t
-
-
-def _run_in_worker(p: Path):
-    return _run_one(p, _CFG)
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("-i", "--input-dir", type=Path, help="folder that contains one sub-folder per sequence")
+    ap.add_argument("-o", "--output-dir", type=Path, default=Path("temporal_data"))
+    ap.add_argument("--output-format", default="parquet", choices=("parquet", "csv"))
+    ap.add_argument("--sigma0", type=float, default=0.5)
+    ap.add_argument("--K", type=int, default=9)
+    ap.add_argument("--strides", type=int, nargs="+", default=[1, 2, 4])
+    ap.add_argument("--start", type=int, default=0)
+    ap.add_argument("--window", type=int, default=100, help="frames per sub-sequence (of the strided sequence)")
+    ap.add_argument("--hop", type=int, default=100, help="distance between window starts, in original frames")
+    ap.add_argument("--border", type=int, default=16)
+    ap.add_argument("--per-frame", action="store_true", help="also write per-centre-frame values (large)")
+    ap.add_argument("--batch-size", type=int, default=20, help="sequences per output file (a file is written after every batch)")
+    ap.add_argument("--workers", type=int, default=1, help="sequences processed in parallel (0 = all CPU cores). Each worker is single-threaded.")
+    ap.add_argument("--no-sil", action="store_true", help="skip the hard-edge diagnostics (flat_frac, hardedge_*, sil_* = NaN); about 35%% faster")
+    ap.add_argument("--resume", action="store_true", help="continue an interrupted run in the same output dir (skips sequences listed in done_sequences.txt; settings must match)")
+    ap.add_argument("--limit", type=int, default=0, help="only process the first N sequences (quick test / timing)")
+    ap.add_argument("--selftest", action="store_true")
+    return ap
 
 
 def main() -> int:
-    parser = build_argument_parser()
-    args = parser.parse_args()
-    if args.selftest:
-        return selftest()
-    if args.input_dir is None or not args.input_dir.is_dir():
-        parser.error("--input-dir must be an existing directory")
-    if args.window < 3:
-        parser.error("window must be great equal 3")
-    cfg = Cfg(
-        args.sigma0,
-        args.K,
-        args.start,
-        tuple(sorted(set(args.strides))),
-        args.window,
-        args.hop,
-        args.border,
-        args.per_frame,
-    )
-    cfg.sc = scales(cfg.sigma0, cfg.K)
-    wl = band_wavelengths(cfg.sc)
+    ap = build_argument_parser()
+    a = ap.parse_args()
 
-    cfg.sil = not args.no_sil
-    out_dir = args.output_dir
+    if a.selftest:
+        return selftest()
+
+    if a.input_dir is None or not a.input_dir.is_dir():
+        ap.error("--input-dir must be an existing directory")
+    if a.window < 3:
+        ap.error("window must be great equal 3")
+    out_dir = a.output_dir
     out_dir.mkdir(parents=True, exist_ok=True)
+
+    cfg = Cfg(
+        sigma0=a.sigma0,
+        K=a.K,
+        start=a.start,
+        strides=tuple(sorted(set(a.strides))),
+        window=a.window,
+        hop=a.hop,
+        border=a.border,
+        per_frame=a.per_frame,
+        sc=scales(a.sigma0, a.K),
+        sil=(not a.no_sil)
+    )
+
+    wl = band_wavelengths(cfg.sc)
     settings = {
         "sigma0": cfg.sigma0,
         "K": cfg.K,
@@ -436,24 +403,24 @@ def main() -> int:
         "window": cfg.window,
         "hop": cfg.hop,
         "border": cfg.border,
-        "sil": cfg.sil,
+        "sil": cfg.sil
     }
     done_file = out_dir / "done_sequences.txt"
-    existing = sorted(out_dir.glob(f"part-*.{args.output_format}"))
+    existing = sorted(out_dir.glob(f"part-*.{a.output_format}"))
     done_names: set = set()
-    if args.resume:
+    if a.resume:
         bj = out_dir / "bands.json"
         if bj.exists():
             old = json.loads(bj.read_text())
             diff = [k for k in ("sigma0", "K", "start", "strides", "window", "hop", "border", "sil") if k in old and old[k] != settings[k]]
             if diff:
-                parser.error(f"--resume: settings differ from the earlier run in {diff}; use a new --output-dir")
+                ap.error(f"--resume: settings differ from the earlier run in {diff}; use a new --output-dir")
         if done_file.exists():
             done_names = {x for x in done_file.read_text().split("\n") if x}
         part = len(existing)
     else:
         if existing:
-            parser.error(f"{out_dir} already contains part files; use --resume or another --output-dir (nothing was deleted)")
+            ap.error(f"{out_dir} already contains part files; use --resume or another --output-dir (nothing was deleted)")
         done_file.write_text("")
         part = 0
     (out_dir / "bands.json").write_text(json.dumps(settings, indent=2))
@@ -462,12 +429,12 @@ def main() -> int:
         ", ".join(f"{k}:{w:.2f}" for k, w in enumerate(wl)),
     )
 
-    all_seqs = load_sequences(args.input_dir)
+    all_seqs = load_sequences(a.input_dir)
     seqs = [p for p in all_seqs if p.name not in done_names]
-    if args.limit > 0:
-        seqs = seqs[: args.limit]
+    if a.limit > 0:
+        seqs = seqs[: a.limit]
     total = len(seqs)
-    workers = args.workers if args.workers > 0 else (os.cpu_count() or 1)
+    workers = a.workers if a.workers > 0 else (os.cpu_count() or 1)
     workers = max(1, min(workers, total)) if total else 1
     print(
         f"Found {len(all_seqs)} sequences ({len(done_names)} already done, {total} to do); start {cfg.start}, strides {cfg.strides}; "
@@ -482,12 +449,12 @@ def main() -> int:
         nonlocal part
         if not rows_b:
             return
-        out = out_dir / f"part-{part:05d}.{args.output_format}"
-        write_to_file(out, rows_b, args.output_format)
+        out = out_dir / f"part-{part:05d}.{a.output_format}"
+        write_to_file(out, rows_b, a.output_format)
         if frows_b:
             pf = out_dir / "per_frame"
             pf.mkdir(exist_ok=True)
-            write_to_file(pf / f"part-{part:05d}.{args.output_format}", frows_b, args.output_format)
+            write_to_file(pf / f"part-{part:05d}.{a.output_format}", frows_b, a.output_format)
         with done_file.open("a") as fh:  # recorded only after the part file exists
             fh.write("\n".join(names_b) + "\n")
         print(f"      saved {out.name} ({len(rows_b):,} rows, {len(names_b)} sequences)", flush=True)
@@ -513,7 +480,7 @@ def main() -> int:
             f"[{done}/{total}] {name}  {dt:6.1f}s{'  FAILED' if err else ''}  elapsed {el/60:6.1f} min  ETA {eta/60:7.1f} min",
             flush=True,
         )
-        if len(names_b) >= args.batch_size:
+        if len(names_b) >= a.batch_size:
             flush()
 
     if workers == 1:
