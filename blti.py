@@ -217,6 +217,8 @@ def _compute_sequence(path, cfg, frame_paths, N):
 
             seq_start += cfg.hop
 
+    if not rows:
+        return path.name, [], [], f"no complete window: {N} frames, start {cfg.start}, window {cfg.window}, strides {cfg.strides}"
     return path.name, rows, frows, ""
 
 
@@ -358,7 +360,7 @@ def build_argument_parser() -> argparse.ArgumentParser:
     ap.add_argument("--per-frame", action="store_true", help="also write per-centre-frame values (large)")
     ap.add_argument("--batch-size", type=int, default=20, help="sequences per output file (a file is written after every batch)")
     ap.add_argument("--workers", type=int, default=1, help="sequences processed in parallel (0 = all CPU cores). Each worker is single-threaded.")
-    ap.add_argument("--no-sil", action="store_true", help="skip the hard-edge diagnostics (flat_frac, hardedge_*, sil_* = NaN); about 35%% faster")
+    ap.add_argument("--no-sil", action="store_true", help="skip the hard-edge diagnostics (flat_frac, hardedge_*, sil_* = NaN); about 35%% faster. Not for the pilot: its scene exclusion needs hardedge_wmass_mean")
     ap.add_argument("--resume", action="store_true", help="continue an interrupted run in the same output dir (skips sequences listed in done_sequences.txt; settings must match)")
     ap.add_argument("--limit", type=int, default=0, help="only process the first N sequences (quick test / timing)")
     ap.add_argument("--selftest", action="store_true")
@@ -376,6 +378,8 @@ def main() -> int:
         ap.error("--input-dir must be an existing directory")
     if a.window < 3:
         ap.error("window must be great equal 3")
+    if a.hop < 1:
+        ap.error("hop must be >= 1")
     out_dir = a.output_dir
     out_dir.mkdir(parents=True, exist_ok=True)
 

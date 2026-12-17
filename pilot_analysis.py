@@ -119,6 +119,8 @@ def validity(df):
     dropped = (df[df.bad].groupby(["scene", "lit", "motion", "stride"])["start_frame"]
                .apply(lambda s: " ".join(map(str, sorted(s.unique())))).rename("dropped_window_starts").reset_index())
     s1 = df[df.stride == df.stride.min()]
+    if s1["hardedge_wmass_mean"].isna().any():
+        raise SystemExit("hardedge_wmass_mean contains NaN: compute the pilot BLTI without --no-sil")
     he = s1.groupby(["scene", "lit"])["hardedge_wmass_mean"].median().rename("hardedge_median").reset_index()
     he["excluded"] = he.hardedge_median >= MAX_HARDEDGE
     keep, ex = he[~he.excluded].hardedge_median, he[he.excluded].hardedge_median
