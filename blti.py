@@ -1,20 +1,16 @@
 #!/usr/bin/env python3
 """
-input: directory path of sequences
-output: csv or parquet
-sequence name format: volname-level-method-lighting-rate-vmethod-subdiv-transforms-axis
-one row per (sequence, stride, window); columns:
-  parse_name() fields (dataset_name,level,method,lighting_enabled,true_samples,virtual_sampling_method,virtual_samples,trans_type,trans_axis),
-  sigma0, stride, window_len, start_frame, n_centers, edge_mass_mean/min, border_mass_max,
-  diagnostics (NOT part of BLTI, for window screening): flat_frac_mean,
-     hardedge_area_mean / hardedge_wmass_mean (area / edge-weight share of boundaries between two flat colour regions),
-     zero_weight_frames (frames whose edge weights are all zero -> theta falls back to the unweighted RMS),
-     sil_0..sil_{K-1} (share of the weighted residual energy sum(w R^2) lying on those hard edges, mean over centre frames),
-  blti_0.., rmsr_0.., rmss_0..
-  with --insets N ..: blti_k_inN (theta of band k with the outer N pixels left out of both root mean squares; bands and edge weights are
-     those of the full frame) and outer_mass_mean_inN (share of the edge weight in the outer N pixels, mean over centre frames)
-speed: --workers N processes N sequences in parallel; --no-sil skips the hard-edge diagnostics (flat_frac, hardedge_*, sil_* become NaN, ~35 % faster);
-a progress line with timing and ETA is printed after every sequence; --resume continues an interrupted run.
+blti.py - temporal coherence (BLTI) per window of rendered image sequences. Metric, parameters and columns: experiment_design.md.
+
+Input
+  -i        one sequence folder, or a folder with sequence folders directly in it or one level below;
+            sequence folders are named volume-level-method-lighting-rate-vmethod-subdiv-motion-axis
+Output
+  -o        part-*.parquet (or .csv): one row per sequence, stride and window; bands.json: settings of the run
+
+    python blti.py -i [sequence directory] -o [directory] --strides 1 2 5 --workers 0
+    python blti.py -i [sequence directory] -o [directory] ... --resume     # continue an interrupted run
+    python blti.py --selftest
 """
 
 import argparse
@@ -43,26 +39,19 @@ BLTI_P = 95.0
 BLTI_GAMMA = 2.0
 BLTI_EPS = 1e-6
 
-# hard-boundary diagnostics (scene exclusion rule, see thesis 4.3 / Appendix A)
-FLAT_STD = 0.004
-FLAT_MIN_AREA = 300
-HARD_DIL = 5
-HARD_STEP = 0.2
+BORDER_SHARE = 0.5
 
 
 @dataclass
 class Cfg:
     sigma0: float = 0.5
-    K: int = 9
+    K: int = 12
     start: int = 0
     strides: tuple = (1,)
     window: int = 100
-    hop: int = 100
-    border: int = 16
+    hop: int | None = None
     per_frame: bool = False
     sc: tuple | None = None
-    sil: bool = True
-    insets: tuple = ()
 
 
 # ---------------------------------------------------------------------------
@@ -120,60 +109,21 @@ def weighted_rms(weight: np.ndarray, X: np.ndarray) -> float:
 
 
 # ---------------------------------------------------------------------------
-# Diagnostics (not part of BLTI): hard edges, silhouette share, border insets
+# Image border: coarsest band whose edge weight does not lie mostly within 2 sigma of the border
 # ---------------------------------------------------------------------------
 
 
-def _hard_edge_zone(rgb: np.ndarray, lum: np.ndarray):
-    mu = cv2.blur(lum, (7, 7))
-    flat = np.sqrt(np.maximum(cv2.blur(lum * lum, (7, 7)) - mu * mu, 0.0)) < FLAT_STD
-    q = np.round(rgb * 15).astype(np.int32)
-    key = q[..., 0] * 256 + q[..., 1] * 16 + q[..., 2]
-    keys, counts = np.unique(key[flat], return_counts=True)
-    cnt = np.zeros(lum.shape, np.int16)
-    kern = cv2.getStructuringElement(
-        cv2.MORPH_ELLIPSE, (2 * HARD_DIL + 1, 2 * HARD_DIL + 1)
-    )
-    for kk, cc in zip(keys, counts):
-        if cc >= FLAT_MIN_AREA:
-            cnt += cv2.dilate((flat & (key == kk)).astype(np.uint8), kern).astype(
-                np.int16
-            )
-    step = (
-        cv2.dilate(lum, np.ones((5, 5), np.uint8))
-        - cv2.erode(lum, np.ones((5, 5), np.uint8))
-    ) >= HARD_STEP
-    zone = (cnt >= 2) & step
-    return cv2.dilate(zone.astype(np.uint8), np.ones((3, 3), np.uint8)) > 0, flat
+def border_widths(sc: tuple) -> list:
+    return [math.ceil(round(2 * s, 6)) for s in sc[1:]]
 
 
-def _share(weight: np.ndarray, zone: np.ndarray, X: np.ndarray) -> float:
-    if np.sum(weight) < BLTI_EPS:
-        weight = np.ones_like(X)
-    tot = float(np.sum(weight * X**2))
-    return float(np.sum(weight[zone] * X[zone] ** 2) / tot) if tot > 0 else 0.0
-
-
-def _inset_keys(cfg) -> list:
-    return [
-        key
-        for m in cfg.insets
-        for key in [f"outer_mass_in{m}"] + [f"blti_{k}_in{m}" for k in range(cfg.K)]
-    ]
-
-
-def _inset_values(w: np.ndarray, Rs: list, Ss: list, insets: tuple) -> dict:
-    out = {}
+def border_max_band(w: np.ndarray, widths: list) -> int:
     tot = float(w.sum())
-    for m in insets:
-        c = (slice(m, w.shape[0] - m), slice(m, w.shape[1] - m))
-        wi = w[c]
-        out[f"outer_mass_in{m}"] = 1.0 - float(wi.sum()) / tot if tot > 0 else 0.0
-        for k, (R, S) in enumerate(zip(Rs, Ss)):
-            out[f"blti_{k}_in{m}"] = weighted_rms(wi, R[c]) / max(
-                weighted_rms(wi, S[c]), BLTI_EPS
-            )
-    return out
+    for k in range(len(widths) - 1, -1, -1):
+        m = widths[k]
+        if tot - float(w[m:-m, m:-m].sum()) <= BORDER_SHARE * tot:
+            return k
+    return -1
 
 
 # ---------------------------------------------------------------------------
@@ -181,33 +131,13 @@ def _inset_values(w: np.ndarray, Rs: list, Ss: list, insets: tuple) -> dict:
 # ---------------------------------------------------------------------------
 
 
-def _load(path: Path, sc: tuple, border: int, sil: bool = True):
+def _load(path: Path, sc: tuple, widths: list):
     rgb = load_rgb_image(path) / 255.0
     img = 0.2126 * rgb[..., 0] + 0.7152 * rgb[..., 1] + 0.0722 * rgb[..., 2]
     bands = compute_bands(img, sc)
     w = edge_weights(img)
     tot = float(w.sum())
-    m = border
-    if tot > 0 and m > 0:
-        inner = float(w[m:-m, m:-m].sum())
-        border_mass = (tot - inner) / tot
-    else:
-        border_mass = 0.0
-    if sil:
-        zone, flat = _hard_edge_zone(rgb, img)
-        flat_frac = float(flat.mean())
-        hardedge_area = float(zone.mean())
-        hardedge_wmass = float(w[zone].sum() / tot) if tot > 0 else 0.0
-    else:
-        zone = None
-        flat_frac = hardedge_area = hardedge_wmass = float("nan")
-    diag = dict(
-        flat_frac=flat_frac,
-        hardedge_area=hardedge_area,
-        hardedge_wmass=hardedge_wmass,
-        zero_weight=int(tot == 0),
-    )
-    return bands, w, float(w.mean()), border_mass, zone, diag
+    return bands, w, float(w.mean()), int(tot == 0), border_max_band(w, widths)
 
 
 def compute_blti(frame_paths: list, cfg: Cfg, window_idxs: list | None = None):
@@ -222,40 +152,31 @@ def compute_blti(frame_paths: list, cfg: Cfg, window_idxs: list | None = None):
     if window_idxs[-1] >= len(frame_paths):
         return vals, fstat
 
-    def load(i):
-        bands, w, em, bm, zone, diag = _load(
-            frame_paths[window_idxs[i]], cfg.sc, cfg.border, cfg.sil
-        )
-        fstat[window_idxs[i]] = (em, bm, diag)
-        return bands, w, zone
+    widths = border_widths(cfg.sc)
 
-    bands_p, _, _ = load(0)
-    bands_c, w, zone = load(1)
+    def load(i):
+        bands, w, em, zero, bm = _load(frame_paths[window_idxs[i]], cfg.sc, widths)
+        fstat[window_idxs[i]] = (em, zero, bm)
+        return bands, w
+
+    bands_p, _ = load(0)
+    bands_c, w = load(1)
 
     for t in range(1, cfg.window - 1):
-        bands_n, w_n, zone_n = load(t + 1)
+        bands_n, w_n = load(t + 1)
         th = np.empty(cfg.K)
         rr = np.empty(cfg.K)
         rs = np.empty(cfg.K)
-        sil = np.empty(cfg.K)
-        Rs, Ss = [], []
         for k in range(cfg.K):
             R = bands_c[k] - 0.5 * (bands_p[k] + bands_n[k])
             S = 0.5 * (bands_n[k] - bands_p[k])
             rr[k] = weighted_rms(w, R)
             rs[k] = weighted_rms(w, S)
             th[k] = rr[k] / max(rs[k], BLTI_EPS)
-            sil[k] = _share(w, zone, R) if zone is not None else np.nan
-            if cfg.insets:
-                Rs.append(R)
-                Ss.append(S)
-        if cfg.insets:
-            fstat[window_idxs[t]][2].update(_inset_values(w, Rs, Ss, cfg.insets))
-        vals[window_idxs[t]] = (th, rr, rs, sil)
+        vals[window_idxs[t]] = (th, rr, rs)
         bands_p = bands_c
         bands_c = bands_n
         w = w_n
-        zone = zone_n
 
     return vals, fstat
 
@@ -299,6 +220,10 @@ def compute_sequence(path: Path, cfg: Cfg):
         return path.name, [], [], f"{type(exc).__name__}: {exc}"
 
 
+def hop_of(cfg: Cfg, stride: int) -> int:
+    return cfg.window * stride if cfg.hop is None else cfg.hop
+
+
 def _compute_sequence(path, cfg, frame_paths, N):
     base = asdict(parse_name(path.name))
     resolution = load_rgb_image(frame_paths[0]).shape[1] if cfg.per_frame else None
@@ -315,25 +240,16 @@ def _compute_sequence(path, cfg, frame_paths, N):
             th = np.mean([vals[t][0] for t in vals], axis=0)
             rr = np.mean([vals[t][1] for t in vals], axis=0)
             rs = np.mean([vals[t][2] for t in vals], axis=0)
-            sl = np.mean([vals[t][3] for t in vals], axis=0)
-            dg = [fstat[t][2] for t in fstat]
             em = [fstat[t][0] for t in fstat]
-            bm = [fstat[t][1] for t in fstat]
             row = dict(base)
-            cs = [seq_start + i * s for i in range(1, cfg.window - 1)]
             row.update(
-                sigma0=cfg.sigma0,
                 stride=s,
                 window_len=cfg.window,
                 start_frame=seq_start,
-                n_centers=len(cs),
                 edge_mass_mean=float(np.mean(em)),
                 edge_mass_min=float(np.min(em)),
-                border_mass_max=float(np.max(bm)),
-                flat_frac_mean=float(np.mean([d["flat_frac"] for d in dg])),
-                hardedge_area_mean=float(np.mean([d["hardedge_area"] for d in dg])),
-                hardedge_wmass_mean=float(np.mean([d["hardedge_wmass"] for d in dg])),
-                zero_weight_frames=int(np.sum([d["zero_weight"] for d in dg])),
+                zero_weight_frames=int(np.sum([fstat[t][1] for t in fstat])),
+                border_max_band=int(np.min([fstat[t][2] for t in fstat])),
             )
             for k in range(cfg.K):
                 row[f"blti_{k}"] = float(th[k])
@@ -341,34 +257,26 @@ def _compute_sequence(path, cfg, frame_paths, N):
                 row[f"rmsr_{k}"] = float(rr[k])
             for k in range(cfg.K):
                 row[f"rmss_{k}"] = float(rs[k])
-            for k in range(cfg.K):
-                row[f"sil_{k}"] = float(sl[k])
-            for key in _inset_keys(cfg):
-                row[key.replace("outer_mass", "outer_mass_mean")] = float(
-                    np.mean([fstat[t][2][key] for t in vals])
-                )
             rows.append(row)
 
             if cfg.per_frame:
-                for t, (th, rr, rs, sl_t) in sorted(vals.items()):
+                for t, (th, rr, rs) in sorted(vals.items()):
                     fr = dict(base)
                     fr.update(
                         resolution=resolution,
-                        sigma0=cfg.sigma0,
                         stride=s,
                         frame_idx=t,
                         edge_mass=fstat[t][0],
-                        border_mass=fstat[t][1],
-                        **fstat[t][2],
+                        zero_weight=fstat[t][1],
+                        border_max_band=fstat[t][2],
                     )
                     for k in range(cfg.K):
                         fr[f"blti_{k}"] = float(th[k])
                         fr[f"rmsr_{k}"] = float(rr[k])
                         fr[f"rmss_{k}"] = float(rs[k])
-                        fr[f"sil_{k}"] = float(sl_t[k])
                     frows.append(fr)
 
-            seq_start += cfg.hop
+            seq_start += hop_of(cfg, s)
 
     if not rows:
         return (
@@ -433,12 +341,12 @@ def build_argument_parser() -> argparse.ArgumentParser:
         "-i",
         "--input-dir",
         type=Path,
-        help="folder that contains one sub-folder per sequence",
+        help="a sequence folder, or a folder with sequence folders in it or one level below",
     )
     ap.add_argument("-o", "--output-dir", type=Path, default=Path("temporal_data"))
     ap.add_argument("--output-format", default="parquet", choices=("parquet", "csv"))
     ap.add_argument("--sigma0", type=float, default=0.5)
-    ap.add_argument("--K", type=int, default=9)
+    ap.add_argument("--K", type=int, default=12)
     ap.add_argument("--strides", type=int, nargs="+", default=[1])
     ap.add_argument("--start", type=int, default=0)
     ap.add_argument(
@@ -450,17 +358,8 @@ def build_argument_parser() -> argparse.ArgumentParser:
     ap.add_argument(
         "--hop",
         type=int,
-        default=100,
-        help="distance between window starts, in original frames",
-    )
-    ap.add_argument("--border", type=int, default=16)
-    ap.add_argument(
-        "--insets",
-        type=int,
-        nargs="+",
-        default=[],
-        metavar="N",
-        help="additionally write theta with the outer N pixels left out, for every N (sensitivity to the image border); the blti_k columns always use the full frame",
+        default=None,
+        help="distance between window starts, in original frames, for all strides (default: window x stride, windows do not overlap)",
     )
     ap.add_argument(
         "--match",
@@ -484,11 +383,6 @@ def build_argument_parser() -> argparse.ArgumentParser:
         type=int,
         default=1,
         help="sequences processed in parallel (0 = all CPU cores). Each worker is single-threaded.",
-    )
-    ap.add_argument(
-        "--no-sil",
-        action="store_true",
-        help="skip the hard-edge diagnostics (flat_frac, hardedge_*, sil_* = NaN); about 35%% faster. Not for the pilot: its scene exclusion needs hardedge_wmass_mean",
     )
     ap.add_argument(
         "--resume",
@@ -516,10 +410,8 @@ def main() -> int:
         ap.error("--input-dir must be an existing directory")
     if a.window < 3:
         ap.error("window must be >= 3")
-    if a.hop < 1:
+    if a.hop is not None and a.hop < 1:
         ap.error("hop must be >= 1")
-    if any(m < 1 for m in a.insets):
-        ap.error("insets must be >= 1")
     out_dir = a.output_dir
     out_dir.mkdir(parents=True, exist_ok=True)
 
@@ -530,11 +422,8 @@ def main() -> int:
         strides=tuple(sorted(set(a.strides))),
         window=a.window,
         hop=a.hop,
-        border=a.border,
         per_frame=a.per_frame,
         sc=scales(a.sigma0, a.K),
-        sil=(not a.no_sil),
-        insets=tuple(sorted(set(a.insets))),
     )
 
     wl = band_wavelengths(cfg.sc)
@@ -546,10 +435,8 @@ def main() -> int:
         "start": cfg.start,
         "strides": list(cfg.strides),
         "window": cfg.window,
-        "hop": cfg.hop,
-        "border": cfg.border,
-        "sil": cfg.sil,
-        "insets": list(cfg.insets),
+        "hop": [hop_of(cfg, s) for s in cfg.strides],
+        "border_px": border_widths(cfg.sc),
     }
     done_file = out_dir / "done_sequences.txt"
     existing = sorted(out_dir.glob(f"part-*.{a.output_format}"))
@@ -567,13 +454,10 @@ def main() -> int:
                     "strides",
                     "window",
                     "hop",
-                    "border",
-                    "sil",
+                    "border_px",
                 )
-                if k in old and old[k] != settings[k]
+                if old.get(k) != settings[k]
             ]
-            if old.get("insets", []) != settings["insets"]:
-                diff.append("insets")
             if diff:
                 ap.error(
                     f"--resume: settings differ from the earlier run in {diff}; use a new --output-dir"
@@ -605,7 +489,7 @@ def main() -> int:
     workers = max(1, min(workers, total)) if total else 1
     print(
         f"Found {len(all_seqs)} sequences ({len(done_names)} already done, {total} to do); start {cfg.start}, strides {cfg.strides}; "
-        f"window {cfg.window}; hop {cfg.hop}; workers {workers}; sil {cfg.sil}",
+        f"window {cfg.window}; hop {settings['hop']}; workers {workers}",
         flush=True,
     )
     rows_b, frows_b, names_b = [], [], []
