@@ -9,6 +9,7 @@ Output
   -o        part-*.parquet (or .csv): one row per sequence, stride and window; bands.json: settings of the run
 
     python blti.py -i [sequence directory] -o [directory] --strides 1 2 5 --workers 0
+    python blti.py -i [sequence directory] -o [directory] --bands 3 10 --workers 0
     python blti.py -i [sequence directory] -o [directory] ... --resume     # continue an interrupted run
     python blti.py --selftest
 """
@@ -45,7 +46,7 @@ BORDER_SHARE = 0.5
 @dataclass
 class Cfg:
     sigma0: float = 0.5
-    K: int = 12
+    bands: tuple = (0, 11)
     start: int = 0
     strides: tuple = (1,)
     window: int = 100
@@ -131,10 +132,10 @@ def border_max_band(w: np.ndarray, widths: list) -> int:
 # ---------------------------------------------------------------------------
 
 
-def _load(path: Path, sc: tuple, widths: list):
+def _load(path: Path, sc: tuple, widths: list, first: int):
     rgb = load_rgb_image(path) / 255.0
     img = 0.2126 * rgb[..., 0] + 0.7152 * rgb[..., 1] + 0.0722 * rgb[..., 2]
-    bands = compute_bands(img, sc)
+    bands = compute_bands(img, sc[first:])
     w = edge_weights(img)
     tot = float(w.sum())
     return bands, w, float(w.mean()), int(tot == 0), border_max_band(w, widths)
@@ -153,9 +154,11 @@ def compute_blti(frame_paths: list, cfg: Cfg, window_idxs: list | None = None):
         return vals, fstat
 
     widths = border_widths(cfg.sc)
+    first, last = cfg.bands
+    n = last - first + 1
 
     def load(i):
-        bands, w, em, zero, bm = _load(frame_paths[window_idxs[i]], cfg.sc, widths)
+        bands, w, em, zero, bm = _load(frame_paths[window_idxs[i]], cfg.sc, widths, first)
         fstat[window_idxs[i]] = (em, zero, bm)
         return bands, w
 
@@ -164,10 +167,10 @@ def compute_blti(frame_paths: list, cfg: Cfg, window_idxs: list | None = None):
 
     for t in range(1, cfg.window - 1):
         bands_n, w_n = load(t + 1)
-        th = np.empty(cfg.K)
-        rr = np.empty(cfg.K)
-        rs = np.empty(cfg.K)
-        for k in range(cfg.K):
+        th = np.empty(n)
+        rr = np.empty(n)
+        rs = np.empty(n)
+        for k in range(n):
             R = bands_c[k] - 0.5 * (bands_p[k] + bands_n[k])
             S = 0.5 * (bands_n[k] - bands_p[k])
             rr[k] = weighted_rms(w, R)
@@ -226,6 +229,7 @@ def hop_of(cfg: Cfg, stride: int) -> int:
 
 def _compute_sequence(path, cfg, frame_paths, N):
     base = asdict(parse_name(path.name))
+    names = range(cfg.bands[0], cfg.bands[1] + 1)
     resolution = load_rgb_image(frame_paths[0]).shape[1] if cfg.per_frame else None
     rows, frows = [], []
     for s in cfg.strides:
@@ -251,12 +255,8 @@ def _compute_sequence(path, cfg, frame_paths, N):
                 zero_weight_frames=int(np.sum([fstat[t][1] for t in fstat])),
                 border_max_band=int(np.min([fstat[t][2] for t in fstat])),
             )
-            for k in range(cfg.K):
-                row[f"blti_{k}"] = float(th[k])
-            for k in range(cfg.K):
-                row[f"rmsr_{k}"] = float(rr[k])
-            for k in range(cfg.K):
-                row[f"rmss_{k}"] = float(rs[k])
+            for col, v in (("blti", th), ("rmsr", rr), ("rmss", rs)):
+                row.update({f"{col}_{k}": float(x) for k, x in zip(names, v)})
             rows.append(row)
 
             if cfg.per_frame:
@@ -270,10 +270,8 @@ def _compute_sequence(path, cfg, frame_paths, N):
                         zero_weight=fstat[t][1],
                         border_max_band=fstat[t][2],
                     )
-                    for k in range(cfg.K):
-                        fr[f"blti_{k}"] = float(th[k])
-                        fr[f"rmsr_{k}"] = float(rr[k])
-                        fr[f"rmss_{k}"] = float(rs[k])
+                    for k, *v in zip(names, th, rr, rs):
+                        fr[f"blti_{k}"], fr[f"rmsr_{k}"], fr[f"rmss_{k}"] = map(float, v)
                     frows.append(fr)
 
             seq_start += hop_of(cfg, s)
@@ -325,12 +323,27 @@ def selftest() -> int:
     print(
         f"re-indexing identity  B_j(sigma0=1) == B_(j+2)(sigma0=0.5): max |diff| = {d:.2e}"
     )
-    for s0, K in ((1.0, 6), (0.5, 9)):
-        print(
-            f"sigma0={s0}, K={K}: peak wavelengths px =",
-            [round(x, 2) for x in band_wavelengths(scales(s0, K))],
-        )
-    return 0 if d < 1e-9 else 1
+    sc = scales(0.5, 12)
+    x = np.arange(512)
+    worst = 0.0
+    for k, wl in enumerate(band_wavelengths(sc)):
+        for q in (16, 8, 4):
+            B = [
+                compute_bands(np.tile(np.sin(2 * np.pi * (x / wl - t / q)), (16, 1)), sc[k : k + 2])[0]
+                for t in range(q + 2)
+            ]
+            one = np.ones_like(B[0])
+            th = np.mean([
+                weighted_rms(one, c - 0.5 * (p + n)) / weighted_rms(one, 0.5 * (n - p))
+                for p, c, n in zip(B, B[1:], B[2:])
+            ])
+            worst = max(worst, abs(th / math.tan(math.pi / q) - 1))
+    print(
+        f"stripes moving 1/16, 1/8, 1/4 wavelength per frame: theta = tan(pi*d/wavelength), largest error {100 * worst:.2f} %"
+    )
+    ok = d < 1e-9 and worst < 0.05
+    print("PASS" if ok else "FAIL")
+    return 0 if ok else 1
 
 
 def build_argument_parser() -> argparse.ArgumentParser:
@@ -345,8 +358,15 @@ def build_argument_parser() -> argparse.ArgumentParser:
     )
     ap.add_argument("-o", "--output-dir", type=Path, default=Path("temporal_data"))
     ap.add_argument("--output-format", default="parquet", choices=("parquet", "csv"))
-    ap.add_argument("--sigma0", type=float, default=0.5)
-    ap.add_argument("--K", type=int, default=12)
+    ap.add_argument("--sigma0", type=float, default=0.5, help="scale of band 0 in px")
+    ap.add_argument(
+        "--bands",
+        type=int,
+        nargs=2,
+        default=[0, 11],
+        metavar=("FIRST", "LAST"),
+        help="bands to compute; band k lies between sigma0*sqrt(2)^k and sigma0*sqrt(2)^(k+1), so its number does not depend on FIRST and LAST",
+    )
     ap.add_argument("--strides", type=int, nargs="+", default=[1])
     ap.add_argument("--start", type=int, default=0)
     ap.add_argument(
@@ -412,24 +432,26 @@ def main() -> int:
         ap.error("window must be >= 3")
     if a.hop is not None and a.hop < 1:
         ap.error("hop must be >= 1")
+    if not 0 <= a.bands[0] <= a.bands[1]:
+        ap.error("bands must be 0 <= FIRST <= LAST")
     out_dir = a.output_dir
     out_dir.mkdir(parents=True, exist_ok=True)
 
     cfg = Cfg(
         sigma0=a.sigma0,
-        K=a.K,
+        bands=tuple(a.bands),
         start=a.start,
         strides=tuple(sorted(set(a.strides))),
         window=a.window,
         hop=a.hop,
         per_frame=a.per_frame,
-        sc=scales(a.sigma0, a.K),
+        sc=scales(a.sigma0, a.bands[1] + 1),
     )
 
     wl = band_wavelengths(cfg.sc)
     settings = {
         "sigma0": cfg.sigma0,
-        "K": cfg.K,
+        "bands": list(cfg.bands),
         "scales_px": cfg.sc,
         "peak_wavelength_px": wl,
         "start": cfg.start,
@@ -449,7 +471,7 @@ def main() -> int:
                 k
                 for k in (
                     "sigma0",
-                    "K",
+                    "bands",
                     "start",
                     "strides",
                     "window",
@@ -475,7 +497,7 @@ def main() -> int:
     (out_dir / "bands.json").write_text(json.dumps(settings, indent=2))
     print(
         "bands (peak wavelength px):",
-        ", ".join(f"{k}:{w:.2f}" for k, w in enumerate(wl)),
+        ", ".join(f"{k}:{w:.2f}" for k, w in enumerate(wl) if k >= cfg.bands[0]),
     )
 
     all_seqs = load_sequences(a.input_dir)
