@@ -1,16 +1,16 @@
 #!/usr/bin/env python3
 """
 blti_validate.py - is BLTI usable, and under which conditions? Generated images with added flicker of known strength.
-Run before the pilot; tests, settings and reasons: experiment_design.md.
 
 Output
   -o        usability.csv    1. theta per band for growing flicker, up to flicker only; if this fails, the script stops
             noise_floor.csv  2. variation of theta when only the random numbers of the flicker change
+            band_limits.csv  2. noise floor and saturation threshold per band
             step_limit.csv   3. rise of theta from 5 to 10 % flicker per band, motion and speed
-            step_limit.png   3. smallest rise per speed, and the noise floor
+            step_limit.png   3. smallest rise per speed, and the noise floors
   exit code 1 if BLTI is not usable or no step passes
 
-    python blti_validate.py -o [directory] [--workers N]     (about 1 GB of memory per process)
+    python blti_validate.py -o [directory] [--workers N]
 """
 
 import argparse
@@ -156,8 +156,13 @@ def repeat_with_new_flicker(job):
     return rows
 
 
+def noise_floors(chance):
+    floor = np.ceil(chance.max(axis=1)) / 100
+    return pd.DataFrame({"noise_floor": floor, "saturation": LIMIT / (1 + floor)})
+
+
 # ---------------------------------------------------------------------------
-# 3. Step limit: up to which speed does doubled flicker change theta by more than the noise floor?
+# 3. Step limit: up to which speed does doubled flicker change theta by at least the noise floor in every band?
 # ---------------------------------------------------------------------------
 
 
@@ -176,7 +181,7 @@ def theta_rise_per_speed(job):
     return rows
 
 
-def plot_step_limit(smallest, floor, path):
+def plot_step_limit(smallest, floors, path):
     import matplotlib
 
     matplotlib.use("Agg")
@@ -186,11 +191,14 @@ def plot_step_limit(smallest, floor, path):
     x = np.arange(len(smallest))
     ax.plot(x, 100 * smallest.values, "o-", color="#1b4f72", lw=1.8)
     for i, v in zip(x, 100 * smallest.values):
-        above = v >= 100 * floor
+        above = v >= 100 * floors.max()
         ax.annotate(f"{v:.1f} %".replace("-", "−"), (i, v), xytext=(4, 10) if above else (-7, -13), ha="left" if above else "right",
                     textcoords="offset points", fontsize=9)
-    ax.axhline(100 * floor, color="#d35400", ls="--", lw=1.4)
-    ax.text(x[0], 100 * floor * 0.62, f"measurement noise floor {100 * floor:.0f} %", color="#d35400", fontsize=9)
+    for floor, bands in floors.groupby(floors).groups.items():
+        ax.axhline(100 * floor, color="#d35400", ls="--", lw=1.2)
+        name = f"band {bands[0]}" if len(bands) == 1 else f"bands {bands[0]}–{bands[-1]}"
+        ax.text(x[0], 100 * floor, f"noise floor {100 * floor:.0f} %, {name}", color="#d35400", fontsize=8, va="center",
+                bbox=dict(fc="white", ec="none", pad=1))
     ax.set_yscale("symlog", linthresh=1)
     ax.set_yticks([0, 1, 2, 5, 10, 20, 50, 100], ["0", "1", "2", "5", "10", "20", "50", "100"])
     ax.set_xticks(x, [speed_name(q) for q in smallest.index])
@@ -234,27 +242,29 @@ def main():
         g = repeats.groupby(["band", "flicker"]).theta
         spread = pd.DataFrame({"theta": g.mean(), "sd_pct": 100 * g.std() / g.mean()}).reset_index()
         spread.to_csv(a.output_dir / "noise_floor.csv", index=False, float_format="%.4f")
-        chance = 2 * math.sqrt(2) * spread.sd_pct.max() / 100
-        floor = math.ceil(100 * chance) / 100
+        chance = 2 * math.sqrt(2) * spread.pivot(index="band", columns="flicker", values="sd_pct")
+        limits = noise_floors(chance)
+        limits.to_csv(a.output_dir / "band_limits.csv", float_format="%.4f")
         print("\n2. Noise floor: 2 * sqrt(2) * standard deviation of theta in %, only the random numbers change")
-        print((2 * math.sqrt(2) * spread.pivot(index="band", columns="flicker", values="sd_pct")).round(2).to_string())
-        print(f"   largest {100 * chance:.2f} % -> noise floor {100 * floor:.0f} %", flush=True)
+        print(chance.round(2).join(limits.round(3)).to_string(), flush=True)
 
         # 3. step limit
         jobs = [(k, m) for k in bands for m in MOTIONS]
         rises = pd.DataFrame([r for x in pool.imap(theta_rise_per_speed, jobs) for r in x])
 
-    smallest = rises.groupby("speed").rise.min()
-    passed = [q for i, q in enumerate(SPEEDS) if (smallest.loc[list(SPEEDS[: i + 1])] >= floor).all()]
+    smallest = rises.groupby(["speed", "band"]).rise.min().unstack()
+    ok = (smallest >= limits.noise_floor).all(axis=1)
+    passed = [q for i, q in enumerate(SPEEDS) if ok.loc[list(SPEEDS[: i + 1])].all()]
     rises.assign(speed=rises.speed.map(speed_name)).to_csv(a.output_dir / "step_limit.csv", index=False, float_format="%.4f",
                                                          encoding="utf-8-sig")
-    plot_step_limit(smallest, floor, a.output_dir / "step_limit.png")
-    print("\n3. Step limit: smallest rise of theta from 5 to 10 % flicker over all bands and motions")
-    print("\n".join(f"   1/{1 / q:<6.3g} {100 * v:7.2f} %  {'ok' if q in passed else 'no'}" for q, v in smallest.items()))
+    plot_step_limit(smallest.min(axis=1), limits.noise_floor, a.output_dir / "step_limit.png")
+    print("\n3. Step limit: rise of theta in % from 5 to 10 % flicker (smallest over the motions), noise floor needed in every band")
+    table = (100 * smallest.T).round(2)
+    table.columns = [f"1/{1 / q:.3g}" for q in smallest.index]
+    print(table.to_string())
+    print("ok    " + "  ".join(f"{name}: {'yes' if q in passed else 'no'}" for name, q in zip(table.columns, SPEEDS)))
 
-    print(f"\nnoise floor           {floor:.2f}")
-    print(f"saturation threshold  sqrt(3) / {1 + floor:.2f} = {LIMIT / (1 + floor):.3f}")
-    print(f"step limit            {f'wavelength / {1 / max(passed):.3g}' if passed else 'none'}")
+    print(f"\nstep limit  {f'wavelength / {1 / max(passed):.3g}' if passed else 'none'}")
     return 0 if passed else 1
 
 

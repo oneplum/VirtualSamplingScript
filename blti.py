@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-blti.py - temporal coherence (BLTI) per window of rendered image sequences. Metric, parameters and columns: experiment_design.md.
+blti.py - temporal coherence (BLTI) per window of rendered image sequences.
 
 Input
   -i        one sequence folder, or a folder with sequence folders directly in it or one level below;
@@ -39,8 +39,6 @@ BLTI_ALPHA = 2**0.5
 BLTI_P = 95.0
 BLTI_GAMMA = 2.0
 BLTI_EPS = 1e-6
-
-BORDER_SHARE = 0.5
 
 
 @dataclass
@@ -110,35 +108,17 @@ def weighted_rms(weight: np.ndarray, X: np.ndarray) -> float:
 
 
 # ---------------------------------------------------------------------------
-# Image border: coarsest band whose edge weight does not lie mostly within 2 sigma of the border
-# ---------------------------------------------------------------------------
-
-
-def border_widths(sc: tuple) -> list:
-    return [math.ceil(round(2 * s, 6)) for s in sc[1:]]
-
-
-def border_max_band(w: np.ndarray, widths: list) -> int:
-    tot = float(w.sum())
-    for k in range(len(widths) - 1, -1, -1):
-        m = widths[k]
-        if tot - float(w[m:-m, m:-m].sum()) <= BORDER_SHARE * tot:
-            return k
-    return -1
-
-
-# ---------------------------------------------------------------------------
 # Per-frame loading and BLTI over one window
 # ---------------------------------------------------------------------------
 
 
-def _load(path: Path, sc: tuple, widths: list, first: int):
+def _load(path: Path, sc: tuple, first: int):
     rgb = load_rgb_image(path) / 255.0
     img = 0.2126 * rgb[..., 0] + 0.7152 * rgb[..., 1] + 0.0722 * rgb[..., 2]
     bands = compute_bands(img, sc[first:])
     w = edge_weights(img)
     tot = float(w.sum())
-    return bands, w, float(w.mean()), int(tot == 0), border_max_band(w, widths)
+    return bands, w, float(w.mean()), int(tot == 0)
 
 
 def compute_blti(frame_paths: list, cfg: Cfg, window_idxs: list | None = None):
@@ -153,13 +133,12 @@ def compute_blti(frame_paths: list, cfg: Cfg, window_idxs: list | None = None):
     if window_idxs[-1] >= len(frame_paths):
         return vals, fstat
 
-    widths = border_widths(cfg.sc)
     first, last = cfg.bands
     n = last - first + 1
 
     def load(i):
-        bands, w, em, zero, bm = _load(frame_paths[window_idxs[i]], cfg.sc, widths, first)
-        fstat[window_idxs[i]] = (em, zero, bm)
+        bands, w, em, zero = _load(frame_paths[window_idxs[i]], cfg.sc, first)
+        fstat[window_idxs[i]] = (em, zero)
         return bands, w
 
     bands_p, _ = load(0)
@@ -253,7 +232,6 @@ def _compute_sequence(path, cfg, frame_paths, N):
                 edge_mass_mean=float(np.mean(em)),
                 edge_mass_min=float(np.min(em)),
                 zero_weight_frames=int(np.sum([fstat[t][1] for t in fstat])),
-                border_max_band=int(np.min([fstat[t][2] for t in fstat])),
             )
             for col, v in (("blti", th), ("rmsr", rr), ("rmss", rs)):
                 row.update({f"{col}_{k}": float(x) for k, x in zip(names, v)})
@@ -268,7 +246,6 @@ def _compute_sequence(path, cfg, frame_paths, N):
                         frame_idx=t,
                         edge_mass=fstat[t][0],
                         zero_weight=fstat[t][1],
-                        border_max_band=fstat[t][2],
                     )
                     for k, *v in zip(names, th, rr, rs):
                         fr[f"blti_{k}"], fr[f"rmsr_{k}"], fr[f"rmss_{k}"] = map(float, v)
@@ -458,7 +435,6 @@ def main() -> int:
         "strides": list(cfg.strides),
         "window": cfg.window,
         "hop": [hop_of(cfg, s) for s in cfg.strides],
-        "border_px": border_widths(cfg.sc),
     }
     done_file = out_dir / "done_sequences.txt"
     existing = sorted(out_dir.glob(f"part-*.{a.output_format}"))
@@ -476,7 +452,6 @@ def main() -> int:
                     "strides",
                     "window",
                     "hop",
-                    "border_px",
                 )
                 if old.get(k) != settings[k]
             ]
