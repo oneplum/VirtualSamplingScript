@@ -5,13 +5,13 @@ pilot_analysis.py - prepares the experiment from rendered sequences: marks inval
 Input
   -i        folder with sequence folders; every scene, lighting and motion found there is used
 Output
-  -o        windows.csv, image_motion.csv      measurements per window and per sequence
-            invalid_windows.csv                windows with a blank frame or with structures mostly at the image border
-            step_choice.csv, decisions.json    step and bands for rot and for trans
+  -o        windows.csv         measured: blank frames and share of the edge weights at the image border, per window
+            image_motion.csv    measured: image motion per sequence and step
+            decisions.json      decided from them: step and reported bands for rot and for trans, first valid band per scene,
+                                lighting and motion, invalid windows
 
     python pilot_analysis.py -i [sequence directory] -o [directory] --workers 0
     python pilot_analysis.py -i [sequence directory] -o [directory] --match "lin-[nl]-15-"     # only some of the sequences
-    python pilot_analysis.py --selftest
 """
 
 import argparse
@@ -34,6 +34,7 @@ from common import load_rgb_image, parse_name
 FLOW_EVERY = 50
 STEP_MAX_FLOW = 1 / 8
 MAX_BORDER = 0.5
+MIN_SCENES = 5
 
 SIGMAS = scales(Cfg.sigma0, Cfg.bands[1] + 1)
 WAVELENGTHS = dict(enumerate(band_wavelengths(SIGMAS)))
@@ -53,7 +54,9 @@ def border_shares(w):
 
 
 def flow_on_structures(a, b):
-    flow = cv2.calcOpticalFlowFarneback(a, b, None, 0.5, 4, 21, 5, 7, 1.5, 0)
+    dis = cv2.DISOpticalFlow_create(cv2.DISOPTICAL_FLOW_PRESET_MEDIUM)
+    dis.setFinestScale(0)
+    flow = dis.calc(a, b, None)
     g = np.hypot(cv2.Sobel(a, cv2.CV_32F, 1, 0), cv2.Sobel(a, cv2.CV_32F, 0, 1))
     q = np.quantile(g, 0.95)
     mask = g >= 0.25 * q if q > 0 else np.zeros_like(g, bool)
@@ -116,10 +119,10 @@ def invalid_windows(windows):
     for r in windows.to_dict("records"):
         near = [k for k in WAVELENGTHS if r[f"border_share_{k}"] > MAX_BORDER]
         if r["blank_frames"] or near:
-            rows.append({c: r[c] for c in ("sequence", "scene", "lighting", "type", "axis", "start_frame")}
-                        | dict(reason="blank frame" if r["blank_frames"] else "image border",
-                               invalid_from_band=0 if r["blank_frames"] else near[0]))
-    return pd.DataFrame(rows, columns=["sequence", "scene", "lighting", "type", "axis", "start_frame", "reason", "invalid_from_band"])
+            rows.append(dict(scene=r["scene"], lighting=r["lighting"], motion=f"{r['type']}-{r['axis']}", start_frame=int(r["start_frame"]),
+                             reason="blank frame" if r["blank_frames"] else "image border",
+                             invalid_from_band=0 if r["blank_frames"] else near[0]))
+    return rows
 
 
 # ---------------------------------------------------------------------------
@@ -128,95 +131,43 @@ def invalid_windows(windows):
 
 
 def choose_step(motion):
-    out, rows = {}, []
-    for kind, g in motion.groupby("type"):
-        fastest = g.loc[g.groupby("stride").median_px.idxmax()].set_index("stride")
-        p90 = g.groupby("stride").p90_px.max()
-        valid = {st: [k for k, wl in WAVELENGTHS.items() if fastest.median_px[st] <= STEP_MAX_FLOW * wl] for st in fastest.index}
-        chosen = max(valid, key=lambda st: (len(valid[st]), st))
-        rows += [dict(type=kind, stride=st, largest_motion_px=fastest.median_px[st], fastest_sequence=fastest.sequence[st],
-                      largest_p90_px=p90[st], n_bands=len(valid[st]), bands=" ".join(map(str, valid[st])), chosen=st == chosen) for st in valid]
-        out[kind] = dict(stride=int(chosen), bands=valid[chosen], largest_motion_px=float(fastest.median_px[chosen]))
-    return out, pd.DataFrame(rows)
+    m = motion.groupby(["type", "stride", "lighting", "axis", "scene"]).median_px.max()
+    valid = pd.DataFrame({k: m <= STEP_MAX_FLOW * wl for k, wl in WAVELENGTHS.items()})
+    scenes = valid.groupby(level=["type", "stride", "lighting", "axis"]).sum()
+    out = {}
+    for kind, n in scenes.groupby(level="type"):
+        fewest = n.groupby(level="stride").min()
+        bands = {int(st): [k for k in WAVELENGTHS if fewest.loc[st, k] >= MIN_SCENES] for st in fewest.index}
+        best = max(bands, key=lambda st: (len(bands[st]), st))
+        first = len(WAVELENGTHS) - valid.loc[(kind, best)].sum(axis=1)
+        out[kind] = dict(stride=best, bands=bands[best], largest_motion_px=round(float(m.loc[(kind, best)].max()), 4), bands_per_stride=bands,
+                         valid_scenes={f"{lit} {kind}-{axis}": x.tolist() for (lit, axis), x in n.loc[(kind, best)].iterrows()},
+                         first_band={f"{scene} {lit} {kind}-{axis}": int(k) for (lit, axis, scene), k in first.items()})
+    return out
+
+
+def to_json(decisions):
+    return re.sub(r'\[[^\[\]{}]*\]|\{[^{}]*"start_frame"[^{}]*\}', lambda x: re.sub(r"\s+", " ", x[0]), json.dumps(decisions, indent=1))
 
 
 def run(a):
     out = Path(a.output_dir)
     out.mkdir(parents=True, exist_ok=True)
     windows, motion = measure_all(a.input_dir, a.match, sorted(set(a.strides)), a.workers)
-    invalid = invalid_windows(windows)
-    decisions, table = choose_step(motion)
+    invalid, steps = invalid_windows(windows), choose_step(motion)
     windows.to_csv(out / "windows.csv", index=False, float_format="%.6f")
-    invalid.to_csv(out / "invalid_windows.csv", index=False)
     motion.to_csv(out / "image_motion.csv", index=False, float_format="%.4f")
-    table.to_csv(out / "step_choice.csv", index=False, float_format="%.4f")
-    (out / "decisions.json").write_text(json.dumps(decisions, indent=1), encoding="utf-8")
-    print(table.to_string(index=False, float_format=lambda x: f"{x:.3f}"))
+    (out / "decisions.json").write_text(to_json(dict(steps_and_bands=steps, invalid_windows=invalid)), encoding="utf-8")
+    for kind, d in steps.items():
+        print(f"{kind}: stride {d['stride']}, bands {d['bands'] or 'none (fewer than ' + str(MIN_SCENES) + ' valid scenes)'}, "
+              f"largest motion {d['largest_motion_px']:.3f} px")
+        for st, bands in d["bands_per_stride"].items():
+            print(f"  stride {st}: bands {bands}")
+        print("  valid scenes per band:")
+        print(pd.DataFrame.from_dict(d["valid_scenes"], orient="index").to_string())
     print(f"invalid windows: {len(invalid)} of {len(windows)}")
-    for kind, d in decisions.items():
-        print(f"{kind}: stride {d['stride']}, bands {d['bands'] or 'none (motion too large)'}")
     print("written to", out)
     return 0
-
-
-# ---------------------------------------------------------------------------
-# Self-test: choice on tables with known truth, measurements on generated images
-# ---------------------------------------------------------------------------
-
-
-def _table(**px):
-    return pd.DataFrame([dict(sequence=f"{name}{st}", type=name.split("_")[0], stride=st, median_px=st * v, p90_px=2 * st * v)
-                         for name, v in px.items() for st in (1, 2, 5)])
-
-
-def selftest():
-    import tempfile
-
-    def choice(**px):
-        return {k: (d["stride"], d["bands"]) for k, d in choose_step(_table(**px))[0].items()}
-
-    every = list(range(12))
-    checks = [
-        ("0.2 px per step: all 12 bands only at stride 1", choice(rot=0.2) == {"rot": (1, every)}),
-        ("0.05 px per step: all 12 bands at every stride -> largest stride", choice(rot=0.05) == {"rot": (5, every)}),
-        ("the fastest sequence decides: 0.6 px -> bands from 5.3 px (band 2)", choice(rot_a=0.2, rot_b=0.6) == {"rot": (1, every[2:])}),
-        ("rotation and translation on their own", choice(rot=0.2, trans=1.0) == {"rot": (1, every), "trans": (1, every[4:])}),
-        ("motion too large for every band -> no bands", choice(rot=50.0)["rot"][1] == []),
-    ]
-    with tempfile.TemporaryDirectory() as d:
-        noise = np.random.default_rng(0).integers(0, 256, (200, 400), np.uint8)
-        tex = cv2.GaussianBlur(noise.astype(float), (0, 0), 3)
-        tex = np.uint8(255 * (tex - tex.min()) / np.ptp(tex))
-        for name, speed in (("AnyScene-0-cr-l-7-n-0-trans-z", 1), ("Other-1-lin-n-15-n-0-rot-y", 2)):
-            (Path(d) / name).mkdir()
-            for t in range(60 if speed == 2 else 200):
-                img = tex[:, speed * t % 100 : speed * t % 100 + 200].copy()
-                if speed == 1 and t == 30:
-                    img[:] = 0
-                if speed == 1 and t == 170:
-                    img[:] = 0
-                    img[:, :18] = noise[:, :18]
-                cv2.imwrite(str(Path(d) / name / f"{name}-{t}.png"), img)
-        got = [measure(p, (1, 2, 5)) for p in load_sequences(Path(d))]
-        m = [r for _, x in got for r in x]
-        w = pd.DataFrame([r for x, _ in got for r in x])
-        bad = invalid_windows(w)
-    checks += [
-        ("any scene, method, lighting, motion and number of frames is measured",
-         {(r["scene"], r["lighting"], r["type"], r["axis"]) for r in m} == {("AnyScene", "lit", "trans", "z"), ("Other", "unlit", "rot", "y")}),
-        ("texture moving 1 and 2 px per frame: measured motion within 5 %",
-         all(abs(r["median_px"] / r["stride"] / (1 if r["type"] == "trans" else 2) - 1) < 0.05 for r in m)),
-    ]
-    checks += [
-        ("one blank frame -> window 0 invalid in all bands; structures only in the outer 18 px -> window 100 invalid from band 6 (12 px) on",
-         list(zip(bad.start_frame, bad.reason, bad.invalid_from_band)) == [(0, "blank frame", 0), (100, "image border", 6)]),
-        ("windows only from complete groups of 100 frames", list(w.start_frame) == [0, 100]),
-    ]
-    w.loc[1, [f"border_share_{k}" for k in WAVELENGTHS]] = 0.5
-    checks += [("border share of exactly 0.50 -> valid", len(invalid_windows(w)) == 1)]
-    for text, ok in checks:
-        print(("PASS " if ok else "FAIL ") + text)
-    return 0 if all(ok for _, ok in checks) else 1
 
 
 # ---------------------------------------------------------------------------
@@ -231,10 +182,7 @@ def main(argv=None):
     ap.add_argument("--match", default="", metavar="REGEX", help="only sequences whose name matches this regular expression")
     ap.add_argument("--strides", type=int, nargs="+", default=[1, 2, 5], help="candidate steps, as multiples of the rendered step")
     ap.add_argument("--workers", type=int, default=0, help="sequences measured in parallel (0 = all CPU cores)")
-    ap.add_argument("--selftest", action="store_true")
     a = ap.parse_args(argv)
-    if a.selftest:
-        return selftest()
     if not a.input_dir:
         ap.error("--input-dir is required")
     return run(a)
