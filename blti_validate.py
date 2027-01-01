@@ -17,8 +17,9 @@ Output
                trend_band[band].png      theta over the flicker amplitude at all speeds, one figure per band
             2. noise_floor.png           smallest distinguishable relative difference per speed and band
             reference.csv, .png       both answers per speed and band, to look up real scenes: noise floor, and which flicker raises
-                                      theta at every amplitude: all types, only the fast ones (theta of the flicker alone >= 1,
-                                      i.e. random and periods up to 4 frames), or not even these
+                                      theta at every amplitude and, at the largest one, by more than the noise floor: all tested
+                                      types, only the fast ones (theta of the flicker alone >= 1, i.e. random and periods up to
+                                      4 frames), or neither
             Tables and figures show the chosen speeds, flicker types, amplitudes and repeats.
 
     python blti_validate.py -o [directory]                         everything (default values)
@@ -68,7 +69,7 @@ TOLERANCE = 0.01
 COLORS = ("#257de0", "#f47230", "#00b894", "#d28e05", "#d2508c", "#4a3aa7", "#e34948", "#008300")
 Y_MAX = 2.05
 SHADES = ("#0d366b", "#1c5cab", "#3987e5", "#86b6ef")
-RAISES = {"all": ("every tested flicker raises Φ", "#1c5cab", "white"), "fast": ("fast flicker raises Φ (random, period ≤ 4)", "#a9cbf3", "#222222"), "no": ("not reliable", "#efeeea", "#222222")}
+RAISES = {"all": ("all tested flicker", "#1c5cab", "white"), "fast": ("fast flicker only", "#a9cbf3", "#222222"), "no": ("neither", "#efeeea", "#222222")}
 
 
 # ---------------------------------------------------------------------------
@@ -264,7 +265,8 @@ def summarize(result):
 def make_reference(trend):
     cell = [trend.speed, trend.band]
     spread = 2 * math.sqrt(2) * trend["std"] / trend["mean"]
-    rises = trend["mean"] > trend.without_flicker
+    floor = spread.groupby(cell).transform("max")
+    rises = (trend["mean"] > trend.without_flicker) & ((trend.amplitude < trend.amplitude.max()) | (trend["mean"] / trend.without_flicker - 1 > floor))
     fast = trend.flicker_only > 1 - 1e-9
     reference = spread.groupby(cell).max().rename("noise_floor").reset_index()
     every = rises.groupby(cell).all().values
@@ -273,7 +275,7 @@ def make_reference(trend):
     return reference
 
 
-def plot_trend(trend, panels, title, a, path):
+def plot_trend(trend, panels, a, path):
     import matplotlib
 
     matplotlib.use("Agg")
@@ -304,13 +306,12 @@ def plot_trend(trend, panels, title, a, path):
         ax.spines[["top", "right"]].set_visible(False)
     for ax in axes[:, 0]:
         ax.set_ylabel("Φ", fontsize=12)
-    handles = [Line2D([], [], color=color, lw=2, label=name_of(kind) + (" (leaves the axis)" if flicker_only(kind) > Y_MAX else "")) for kind, color in zip(a.flicker_types, COLORS)]
-    handles += [Line2D([], [], ls="", marker="D", ms=4, color="#222222", label="flicker only (theory)")]
-    handles += [Line2D([], [], color="#999999", lw=1, ls="--", label="no flicker (motion only)")]
+    handles = [Line2D([], [], color=color, lw=2, label=name_of(kind)) for kind, color in zip(a.flicker_types, COLORS)]
+    handles += [Line2D([], [], ls="", marker="D", ms=4, color="#222222", label="flicker only")]
+    handles += [Line2D([], [], color="#999999", lw=1, ls="--", label="no flicker")]
     for ax in axes.flat[len(panels):]:
         ax.axis("off")
     axes.flat[-1].legend(handles=handles, loc="center", frameon=False, fontsize=11)
-    fig.suptitle(f"{title}, cylinder {a.cover} % of the image", fontsize=13)
     fig.supxlabel("Relative flicker amplitude", fontsize=12)
     fig.tight_layout()
     fig.savefig(path, dpi=200)
@@ -333,7 +334,6 @@ def plot_noise_floor(reference, a, path):
     ax.set_xticks(BANDS, [f"{band}\n{wavelength_of(band)}" for band in BANDS])
     ax.set_xlabel("Band k and its peak wavelength (px)", fontsize=12)
     ax.set_ylabel("Noise floor (% of Φ)", fontsize=12)
-    ax.set_title(f"Smallest distinguishable difference of Φ, cylinder {a.cover} % of the image", fontsize=12, pad=12)
     ax.grid(axis="y", color="#eeeeee", lw=0.6)
     ax.spines[["top", "right"]].set_visible(False)
     ax.legend(frameon=False, fontsize=10)
@@ -349,7 +349,7 @@ def plot_reference(reference, a, path):
     import matplotlib.pyplot as plt
     from matplotlib.patches import Patch
 
-    fig, ax = plt.subplots(figsize=(9, 1.9 + 0.42 * len(a.speeds)))
+    fig, ax = plt.subplots(figsize=(9, 1.5 + 0.42 * len(a.speeds)))
     for speed, band, floor, raises in reference.itertuples(index=False):
         _, color, ink = RAISES[raises]
         row = a.speeds.index(speed)
@@ -363,7 +363,6 @@ def plot_reference(reference, a, path):
     ax.set_ylabel("Motion (px per frame)", fontsize=11)
     ax.tick_params(length=0, labelsize=10)
     ax.spines[:].set_visible(False)
-    ax.set_title(f"Noise floor in % of Φ (numbers) and flicker that raises Φ (color), cylinder {a.cover} % of the image", fontsize=11, pad=32)
     ax.legend(handles=[Patch(color=color, label=label) for label, color, _ in RAISES.values()], loc="lower center", bbox_to_anchor=(0.5, 1), ncols=3, frameon=False, fontsize=10)
     fig.tight_layout()
     fig.savefig(path, dpi=200)
@@ -414,10 +413,10 @@ def main():
     reference.to_csv(a.output_dir / "reference.csv", index=False, float_format="%.6g")
     slowest = a.speeds[0]
     panels = [(slowest, band, f"Band {band} ({wavelength_of(band)} px)") for band in BANDS]
-    plot_trend(trend, panels, f"Motion {slowest:g} px per frame", a, a.output_dir / f"trend_{slowest:g}px.png")
+    plot_trend(trend, panels, a, a.output_dir / f"trend_{slowest:g}px.png")
     for band in BANDS:
         panels = [(speed, band, f"{speed:g} px per frame") for speed in a.speeds]
-        plot_trend(trend, panels, f"Band {band} ({wavelength_of(band)} px)", a, a.output_dir / f"trend_band{band}.png")
+        plot_trend(trend, panels, a, a.output_dir / f"trend_band{band}.png")
     plot_noise_floor(reference, a, a.output_dir / "noise_floor.png")
     plot_reference(reference, a, a.output_dir / "reference.png")
     return 0
