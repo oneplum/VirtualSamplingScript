@@ -1,56 +1,56 @@
 #!/usr/bin/env python3
 """
-pilot_analysis.py - prepares the experiment from rendered sequences: marks invalid windows and chooses the render step and the BLTI bands.
+pilot_analysis.py - measures the image motion of rendered sequences and marks the windows that are dominated by the object outline.
 
 Input
-  -i        folder with sequence folders; every scene, lighting and motion found there is used
+  -i             folder with sequence folders; every scene, lighting and motion found there is used
+  --background   background colours of the renders
+  --strides      steps between two frames for which the motion is measured
+  --bands        first and last band
+  --limit        a band of a window is marked if the outline has more than this percentage of the weighted R² or S² in any frame
 Output
-  -o        windows.csv         measured: blank frames and share of the edge weights at the image border, per window
-            image_motion.csv    measured: image motion per sequence and step
-            decisions.json      decided from them: step and reported bands for rot and for trans, first valid band per scene,
-                                lighting and motion, invalid windows
+  -o             image_motion.csv      motion on the image structures in px per frame, per sequence and stride: median and 90 % quantile
+                 outline_share.csv     per window and band: largest share of the outline in the weighted R² and S², number of frames above the limit
+                 outline_marked.csv    the marked windows with their bands and the frame with the largest share;
+                                       exclude (yes or no) and reason are filled in by hand
+                 outline_images        one image per sequence with marked windows: the outline and the weighted R² and S² in that frame
 
-    python pilot_analysis.py -i [sequence directory] -o [directory] --workers 0
-    python pilot_analysis.py -i [sequence directory] -o [directory] --match "lin-[nl]-15-"     # only some of the sequences
+    python pilot_analysis.py -i [sequence directory] -o [directory] --background "0,0,255" "77,77,204"
+    python pilot_analysis.py -i [sequence directory] -o [directory] --background "0,0,255" "77,77,204" --match "lin-[nl]-15-"     # only some of the sequences
 """
 
 import argparse
-import json
-import math
 import multiprocessing as mp
 import os
 import re
 import sys
-from functools import partial
 from pathlib import Path
 
 import cv2
+import matplotlib
+
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 
-from blti import PATTERN, Cfg, band_wavelengths, edge_weights, load_sequences, scales
+from blti import BLTI_EPS, PATTERN, Cfg, band_wavelengths, compute_bands, edge_weights, load_sequences, scales
 from common import load_rgb_image, parse_name
 
 FLOW_EVERY = 50
-STEP_MAX_FLOW = 1 / 8
-MAX_BORDER = 0.5
-MIN_SCENES = 5
 
-SIGMAS = scales(Cfg.sigma0, Cfg.bands[1] + 1)
-WAVELENGTHS = dict(enumerate(band_wavelengths(SIGMAS)))
-BORDER_PX = [math.ceil(round(2 * s, 6)) for s in SIGMAS[1:]]
+
+def luminance(rgb):
+    return 0.2126 * rgb[..., 0] + 0.7152 * rgb[..., 1] + 0.0722 * rgb[..., 2]
+
+
+def frames_of(path):
+    return sorted(path.glob(PATTERN), key=lambda x: int(x.stem.rsplit("-", 1)[-1]))
 
 
 # ---------------------------------------------------------------------------
-# 1: measurements per sequence: edge weights per window, image motion
+# 1: image motion
 # ---------------------------------------------------------------------------
-
-
-def border_shares(w):
-    total = float(w.sum())
-    if total == 0:
-        return [0.0] * len(BORDER_PX)
-    return [1 - float(w[m:-m, m:-m].sum()) / total for m in BORDER_PX]
 
 
 def flow_on_structures(a, b):
@@ -63,129 +63,173 @@ def flow_on_structures(a, b):
     return np.hypot(flow[..., 0], flow[..., 1])[mask]
 
 
-def measure(seq, strides):
-    cv2.setNumThreads(1)
-    frames = sorted(seq.glob(PATTERN), key=lambda x: int(x.stem.rsplit("-", 1)[-1]))
-    info = parse_name(seq.name)
-    key = dict(sequence=seq.name, scene=info.dataset_name, lighting="lit" if info.lighting_enabled else "unlit",
-               type=info.trans_type, axis=info.trans_axis)
-    pairs = {st: range(0, len(frames) - st, FLOW_EVERY) for st in strides}
-    needed = {i for st in strides for t in pairs[st] for i in (t, t + st)}
-    blank, share, grey = [], [], {}
-    for i, f in enumerate(frames):
-        rgb = load_rgb_image(f)
-        img = 0.2126 * rgb[..., 0] + 0.7152 * rgb[..., 1] + 0.0722 * rgb[..., 2]
-        w = edge_weights(img / 255)
-        blank.append(not w.any())
-        share.append(border_shares(w))
-        if i in needed:
-            grey[i] = np.round(img).astype(np.uint8)
-
-    windows = []
-    for s in range(0, len(frames) - Cfg.window + 1, Cfg.window):
-        top = np.max(share[s : s + Cfg.window], axis=0)
-        windows.append(dict(key, start_frame=s, blank_frames=sum(blank[s : s + Cfg.window]),
-                            **{f"border_share_{k}": float(x) for k, x in enumerate(top)}))
-    motion = []
-    for st in strides:
-        m = [flow_on_structures(grey[t], grey[t + st]) for t in pairs[st]]
-        m = np.concatenate(m) if m else np.empty(0)
-        if not len(m):
-            raise ValueError(f"{seq.name}: no motion measurable at stride {st} ({len(frames)} frames)")
-        motion.append(dict(key, stride=st, median_px=float(np.median(m)), p90_px=float(np.quantile(m, 0.9))))
-    return windows, motion
-
-
-def measure_all(root, match, strides, workers):
-    seqs = [p for p in load_sequences(Path(root)) if re.search(match, p.name)]
-    if not seqs:
-        raise SystemExit("no sequences found")
-    windows, motion = [], []
-    with mp.Pool(min(workers or os.cpu_count() or 1, len(seqs))) as pool:
-        for i, (w, m) in enumerate(pool.imap(partial(measure, strides=strides), seqs), 1):
-            windows += w
-            motion += m
-            print(f"[{i}/{len(seqs)}] {seqs[i - 1].name}", flush=True)
-    return pd.DataFrame(windows), pd.DataFrame(motion)
-
-
-# ---------------------------------------------------------------------------
-# 2: invalid windows
-# ---------------------------------------------------------------------------
-
-
-def invalid_windows(windows):
+def measure_motion(frames, strides):
+    motion = {s: [] for s in strides}
+    for t in range(0, len(frames), FLOW_EVERY):
+        first = np.round(luminance(load_rgb_image(frames[t]))).astype(np.uint8)
+        for s in strides:
+            if t + s < len(frames):
+                motion[s].append(flow_on_structures(first, np.round(luminance(load_rgb_image(frames[t + s]))).astype(np.uint8)))
     rows = []
-    for r in windows.to_dict("records"):
-        near = [k for k in WAVELENGTHS if r[f"border_share_{k}"] > MAX_BORDER]
-        if r["blank_frames"] or near:
-            rows.append(dict(scene=r["scene"], lighting=r["lighting"], motion=f"{r['type']}-{r['axis']}", start_frame=int(r["start_frame"]),
-                             reason="blank frame" if r["blank_frames"] else "image border",
-                             invalid_from_band=0 if r["blank_frames"] else near[0]))
+    for s in strides:
+        px = np.concatenate(motion[s]) if motion[s] else np.empty(0)
+        if not len(px):
+            raise ValueError(f"no motion measurable at stride {s} ({len(frames)} frames)")
+        rows.append(dict(stride=s, median_px=float(np.median(px)), p90_px=float(np.quantile(px, 0.9))))
     return rows
 
 
 # ---------------------------------------------------------------------------
-# 3: render step and bands, rotation and translation on their own
+# 2: share of the outline in the weighted R² and S²
 # ---------------------------------------------------------------------------
 
 
-def choose_step(motion):
-    m = motion.groupby(["type", "stride", "lighting", "axis", "scene"]).median_px.max()
-    valid = pd.DataFrame({k: m <= STEP_MAX_FLOW * wl for k, wl in WAVELENGTHS.items()})
-    scenes = valid.groupby(level=["type", "stride", "lighting", "axis"]).sum()
-    out = {}
-    for kind, n in scenes.groupby(level="type"):
-        fewest = n.groupby(level="stride").min()
-        bands = {int(st): [k for k in WAVELENGTHS if fewest.loc[st, k] >= MIN_SCENES] for st in fewest.index}
-        best = max(bands, key=lambda st: (len(bands[st]), st))
-        first = len(WAVELENGTHS) - valid.loc[(kind, best)].sum(axis=1)
-        out[kind] = dict(stride=best, bands=bands[best], largest_motion_px=round(float(m.loc[(kind, best)].max()), 4), bands_per_stride=bands,
-                         valid_scenes={f"{lit} {kind}-{axis}": x.tolist() for (lit, axis), x in n.loc[(kind, best)].iterrows()},
-                         first_band={f"{scene} {lit} {kind}-{axis}": int(k) for (lit, axis, scene), k in first.items()})
-    return out
+def outline_pixels(rgb, colors, width):
+    square = np.ones((2 * width + 1, 2 * width + 1), np.uint8)
+    background = np.any([np.all(rgb == c, axis=-1) for c in colors], axis=0).astype(np.uint8)
+    areas = cv2.connectedComponents(background, connectivity=4)[1]
+    inside = cv2.erode(background, square, borderValue=0) > 0
+    background = np.isin(areas, np.unique(areas[inside])).astype(np.uint8)
+    return (cv2.dilate(background, square) & cv2.dilate(1 - background, square)) > 0
 
 
-def to_json(decisions):
-    return re.sub(r'\[[^\[\]{}]*\]|\{[^{}]*"start_frame"[^{}]*\}', lambda x: re.sub(r"\s+", " ", x[0]), json.dumps(decisions, indent=1))
+def read_frame(path, background, width, sc):
+    rgb = load_rgb_image(path)
+    grey = luminance(rgb / 255.0)
+    w = edge_weights(grey)
+    if w.sum() < BLTI_EPS:
+        w = np.ones_like(w)
+    return compute_bands(grey, sc), w, outline_pixels(rgb, background, width)
+
+
+def weighted_squares(before, frame, after, k):
+    w = frame[1]
+    R = frame[0][k] - 0.5 * (before[0][k] + after[0][k])
+    S = 0.5 * (after[0][k] - before[0][k])
+    return w * R**2, w * S**2
+
+
+def outline_shares(paths, background, width, sc):
+    shares = np.zeros((len(paths), len(sc) - 1, 2))
+    before, frame = (read_frame(p, background, width, sc) for p in paths[:2])
+    for t in range(1, len(paths) - 1):
+        after = read_frame(paths[t + 1], background, width, sc)
+        for k in range(len(sc) - 1):
+            for i, x in enumerate(weighted_squares(before, frame, after, k)):
+                shares[t, k, i] = x[frame[2]].sum() / x.sum() if x.sum() > 0 else 0
+        before, frame = frame, after
+    return shares
+
+
+# ---------------------------------------------------------------------------
+# 3: images for the decision by hand
+# ---------------------------------------------------------------------------
+
+
+def band_label(k, wavelength):
+    return f"Band {k} ({wavelength:.1f} px)" if wavelength < 10 else f"Band {k} ({wavelength:.0f} px)"
+
+
+def draw_marked(windows, frames, background, width, sc, first, path):
+    wavelengths = band_wavelengths(sc)
+    fig, axes = plt.subplots(len(windows), 3, figsize=(10.5, 3.75 * len(windows)), squeeze=False)
+    for ax, w in zip(axes, windows):
+        t, k = w["start_frame"] + w["peak"][0], w["peak"][1]
+        before, frame, after = (read_frame(frames[i], background, width, sc) for i in (t - 1, t, t + 1))
+        picture = load_rgb_image(frames[t]).astype(np.uint8)
+        picture[frame[2]] = (255, 140, 0)
+        ax[0].imshow(picture)
+        ax[0].set_title(f"Window {w['start_frame']}, frame {t}", fontsize=10)
+        ax[0].set_ylabel("marked bands:\n" + w["bands"], fontsize=10)
+        for a, x, name, share in zip(ax[1:], weighted_squares(before, frame, after, k), ("R²", "S²"), w["peak_shares"]):
+            x = np.sqrt(x)
+            a.imshow(x, cmap="Blues", vmin=0, vmax=np.quantile(x[x > 0], 0.99) if x.any() else 1)
+            a.set_title(f"{band_label(first + k, wavelengths[k])}: weight × {name}, outline {100 * share:.0f} %", fontsize=10)
+    for a in axes.flat:
+        a.set(xticks=[], yticks=[])
+    fig.tight_layout()
+    fig.savefig(path, dpi=150)
+    plt.close(fig)
+
+
+# ---------------------------------------------------------------------------
+# 4: all sequences
+# ---------------------------------------------------------------------------
+
+
+def measure(job):
+    seq, a, background, out = job
+    cv2.setNumThreads(1)
+    frames = frames_of(seq)
+    info = parse_name(seq.name)
+    key = dict(scene=info.dataset_name, lighting="lit" if info.lighting_enabled else "unlit", motion=f"{info.trans_type}-{info.trans_axis}")
+    first, last = a.bands
+    sc = scales(Cfg.sigma0, last + 1)[first:]
+    motion = [dict(sequence=seq.name, **key, **m) for m in measure_motion(frames, a.strides)]
+    table, marked = [], []
+    for start in range(0, len(frames) - Cfg.window + 1, Cfg.window):
+        shares = outline_shares(frames[start : start + Cfg.window], background, a.outline_width, sc)
+        above = (shares > a.limit / 100).any(axis=2)
+        for k in range(last - first + 1):
+            table.append(dict(sequence=seq.name, **key, start_frame=start, band=first + k, max_share_r2=shares[:, k, 0].max(),
+                              max_share_s2=shares[:, k, 1].max(), frames_above_limit=int(above[:, k].sum())))
+        if above.any():
+            t, k, _ = np.unravel_index(shares.argmax(), shares.shape)
+            marked.append(dict(key, start_frame=start, bands=" ".join(str(first + b) for b in np.flatnonzero(above.any(axis=0))),
+                               frames_above_limit=int(above.any(axis=1).sum()), frame=int(start + t), share=shares.max(), exclude="", reason="",
+                               peak=(t, k), peak_shares=shares[t, k]))
+    if marked:
+        draw_marked(marked, frames, background, a.outline_width, sc, first, out / "outline_images" / f"{seq.name}.png")
+    return motion, table, [{c: v for c, v in m.items() if not c.startswith("peak")} for m in marked]
+
+
+def filled_in(path):
+    return path.exists() and pd.read_csv(path, sep=None, engine="python", dtype=str, encoding="utf-8-sig", encoding_errors="replace").exclude.notna().any()
 
 
 def run(a):
     out = Path(a.output_dir)
-    out.mkdir(parents=True, exist_ok=True)
-    windows, motion = measure_all(a.input_dir, a.match, sorted(set(a.strides)), a.workers)
-    invalid, steps = invalid_windows(windows), choose_step(motion)
-    windows.to_csv(out / "windows.csv", index=False, float_format="%.6f")
+    if filled_in(out / "outline_marked.csv"):
+        raise SystemExit(f"{out / 'outline_marked.csv'} is already filled in; use another --output-dir (nothing was changed)")
+    seqs = [p for p in load_sequences(Path(a.input_dir)) if re.search(a.match, p.name)]
+    if not seqs:
+        raise SystemExit("no sequences found")
+    (out / "outline_images").mkdir(parents=True, exist_ok=True)
+    background = [tuple(map(int, c.split(","))) for c in a.background]
+    motion, table, marked = [], [], []
+    with mp.Pool(min(a.workers or os.cpu_count() or 1, len(seqs))) as pool:
+        for i, (m, t, w) in enumerate(pool.imap(measure, [(p, a, background, out) for p in seqs]), 1):
+            motion += m
+            table += t
+            marked += w
+            print(f"[{i}/{len(seqs)}] {seqs[i - 1].name}", flush=True)
+    motion, table = pd.DataFrame(motion), pd.DataFrame(table)
+    marked = pd.DataFrame(marked, columns=["scene", "lighting", "motion", "start_frame", "bands", "frames_above_limit", "frame", "share", "exclude", "reason"])
     motion.to_csv(out / "image_motion.csv", index=False, float_format="%.4f")
-    (out / "decisions.json").write_text(to_json(dict(steps_and_bands=steps, invalid_windows=invalid)), encoding="utf-8")
-    for kind, d in steps.items():
-        print(f"{kind}: stride {d['stride']}, bands {d['bands'] or 'none (fewer than ' + str(MIN_SCENES) + ' valid scenes)'}, "
-              f"largest motion {d['largest_motion_px']:.3f} px")
-        for st, bands in d["bands_per_stride"].items():
-            print(f"  stride {st}: bands {bands}")
-        print("  valid scenes per band:")
-        print(pd.DataFrame.from_dict(d["valid_scenes"], orient="index").to_string())
-    print(f"invalid windows: {len(invalid)} of {len(windows)}")
+    table.to_csv(out / "outline_share.csv", index=False, float_format="%.4f")
+    marked.to_csv(out / "outline_marked.csv", index=False, float_format="%.2f", encoding="utf-8-sig")
+    print("\nImage motion in px per frame (90 % quantile)")
+    print(motion.pivot_table(index=["scene", "lighting", "stride"], columns="motion", values="p90_px").round(2).to_string())
+    print(f"\nMarked: {len(marked)} of {table.groupby(['sequence', 'start_frame']).ngroups} windows, "
+          f"{(table.frames_above_limit > 0).sum()} of {len(table)} windows x bands")
+    for name in table.groupby("sequence").filter(lambda x: (x.max_share_r2 + x.max_share_s2).max() == 0).sequence.unique():
+        print(f"no outline found in {name}: check --background")
     print("written to", out)
     return 0
 
 
-# ---------------------------------------------------------------------------
-# Command line
-# ---------------------------------------------------------------------------
-
-
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("-i", "--input-dir")
+    ap.add_argument("-i", "--input-dir", required=True)
     ap.add_argument("-o", "--output-dir", default="pilot_report")
+    ap.add_argument("--background", nargs="+", required=True, metavar="R,G,B", help="background colours of the renders")
     ap.add_argument("--match", default="", metavar="REGEX", help="only sequences whose name matches this regular expression")
-    ap.add_argument("--strides", type=int, nargs="+", default=[1, 2, 5], help="candidate steps, as multiples of the rendered step")
+    ap.add_argument("--strides", type=int, nargs="+", default=[1, 2, 4], help="steps between two frames for the motion (default: 1 2 4)")
+    ap.add_argument("--bands", type=int, nargs=2, default=[1, 11], metavar=("FIRST", "LAST"), help="bands to check (default: 1 11)")
+    ap.add_argument("--limit", type=float, default=50, metavar="PERCENT", help="share of the outline above which a band is marked (default: 50)")
+    ap.add_argument("--outline-width", type=int, default=3, metavar="PX", help="px on each side of the outline that count as outline")
     ap.add_argument("--workers", type=int, default=0, help="sequences measured in parallel (0 = all CPU cores)")
-    a = ap.parse_args(argv)
-    if not a.input_dir:
-        ap.error("--input-dir is required")
-    return run(a)
+    return run(ap.parse_args(argv))
 
 
 if __name__ == "__main__":
