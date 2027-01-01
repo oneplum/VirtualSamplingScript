@@ -5,20 +5,20 @@ blti_validate.py - validation of BLTI on generated turntable images with added f
 A textured cylinder turns about its vertical axis; it covers the whole image, or a part of it on a uniform background.
 All speeds use the same texture and, within one repeat, the same flicker maps. The flicker amplitude is relative to the
 variation of the cylinder over one full turn.
-One run answers three questions for bands 1 to 11
-  1. Does BLTI rise with the flicker?            mean over the repeats, at every speed
-  2. Which difference is distinguishable?        spread over the repeats (only the random flicker maps change)
-  3. Up to which speed does BLTI see flicker?    smallest amplitude above that difference
+One run answers two questions for bands 1 to 11
+  1. Does BLTI rise with the flicker, and under which conditions?   mean over the repeats, at every speed
+  2. Which difference is distinguishable?                           spread over the repeats (only the random flicker maps change)
 
 Output
   -o        blti_validate_result.csv  theta of every generated image sequence; sequences found here are not computed again
             settings.json             cover and constants of this script; a folder is only continued with the same values
             trend.csv                 mean theta over the repeats per speed, band, flicker type and amplitude; value of the flicker alone (theory)
-            1. trend_[speed]px.png       theta over the flicker amplitude, one figure per speed
-            2. noise_floor.csv, .png     smallest distinguishable relative difference per speed and band
-            3. trend_band[band].png      theta over the flicker amplitude, one figure per band with all speeds
-               smallest_amplitude.csv, .png
-                                         smallest flicker amplitude that raises theta by more than the noise floor
+            1. trend_[speed]px.png       theta over the flicker amplitude at the slowest speed, all bands
+               trend_band[band].png      theta over the flicker amplitude at all speeds, one figure per band
+            2. noise_floor.png           smallest distinguishable relative difference per speed and band
+            reference.csv, .png       both answers per speed and band, to look up real scenes: noise floor, and which flicker raises
+                                      theta at every amplitude: all types, only the fast ones (theta of the flicker alone >= 1,
+                                      i.e. random and periods up to 4 frames), or not even these
             Tables and figures show the chosen speeds, flicker types, amplitudes and repeats.
 
     python blti_validate.py -o [directory]                         everything (default values)
@@ -67,7 +67,8 @@ TOLERANCE = 0.01
 
 COLORS = ("#257de0", "#f47230", "#00b894", "#d28e05", "#d2508c", "#4a3aa7", "#e34948", "#008300")
 Y_MAX = 2.05
-SHADES = ("#0d366b", "#1c5cab", "#3987e5", "#86b6ef", "#cde2fb")
+SHADES = ("#0d366b", "#1c5cab", "#3987e5", "#86b6ef")
+RAISES = {"all": ("every tested flicker raises Φ", "#1c5cab", "white"), "fast": ("fast flicker raises Φ (random, period ≤ 4)", "#a9cbf3", "#222222"), "no": ("not reliable", "#efeeea", "#222222")}
 
 
 # ---------------------------------------------------------------------------
@@ -235,6 +236,10 @@ def compute_missing(sequences, cover, path, workers):
 # ---------------------------------------------------------------------------
 
 
+def wavelength_of(band):
+    return f"{WL[band]:.1f}" if WL[band] < 10 else f"{WL[band]:.0f}"
+
+
 def name_of(kind):
     return kind if kind == "random" else f"period {kind}"
 
@@ -256,20 +261,16 @@ def summarize(result):
     return trend
 
 
-def noise_floor(trend):
+def make_reference(trend):
+    cell = [trend.speed, trend.band]
     spread = 2 * math.sqrt(2) * trend["std"] / trend["mean"]
-    return spread.groupby([trend.speed, trend.band]).max().rename("noise_floor").reset_index()
-
-
-def smallest_amplitude(trend, floor):
-    T = trend.merge(floor, on=["speed", "band"])
-    T["seen"] = T["mean"] / T.without_flicker - 1 > T.noise_floor
-    rows = []
-    for (kind, speed, band), g in T.sort_values("amplitude").groupby(["flicker_type", "speed", "band"]):
-        seen = g.seen.values[::-1].cumprod()[::-1].astype(bool)
-        a = g.amplitude.values[seen][0] if seen.any() else math.nan
-        rows.append(dict(flicker_type=kind, speed=speed, band=band, smallest_amplitude=a))
-    return pd.DataFrame(rows).pivot(index=["flicker_type", "speed"], columns="band", values="smallest_amplitude")
+    rises = trend["mean"] > trend.without_flicker
+    fast = trend.flicker_only > 1 - 1e-9
+    reference = spread.groupby(cell).max().rename("noise_floor").reset_index()
+    every = rises.groupby(cell).all().values
+    only_fast = (rises | ~fast).groupby(cell).all().values & fast.any()
+    reference["flicker_raises"] = np.select([every, only_fast], ["all", "fast"], "no")
+    return reference
 
 
 def plot_trend(trend, panels, title, a, path):
@@ -290,7 +291,7 @@ def plot_trend(trend, panels, title, a, path):
             if flicker_only(kind) > Y_MAX:
                 largest.append(g["mean"].max())
             else:
-                ax.plot([x[-1] + 0.15, x[-1] + 0.6], [flicker_only(kind)] * 2, color="#222222", lw=2)
+                ax.plot(x[-1] + 0.4, flicker_only(kind), "D", ms=4, color=color)
         if largest:
             ax.text(x[-1] + 0.6, Y_MAX, f"up to {max(largest):.3g}", ha="right", va="bottom", fontsize=10, color="#333333")
         ax.axhline(g.without_flicker.iloc[0], color="#999999", lw=1, ls="--", zorder=0)
@@ -304,7 +305,7 @@ def plot_trend(trend, panels, title, a, path):
     for ax in axes[:, 0]:
         ax.set_ylabel("Φ", fontsize=12)
     handles = [Line2D([], [], color=color, lw=2, label=name_of(kind) + (" (leaves the axis)" if flicker_only(kind) > Y_MAX else "")) for kind, color in zip(a.flicker_types, COLORS)]
-    handles += [Line2D([], [], color="#222222", lw=2, label="flicker only (theory)")]
+    handles += [Line2D([], [], ls="", marker="D", ms=4, color="#222222", label="flicker only (theory)")]
     handles += [Line2D([], [], color="#999999", lw=1, ls="--", label="no flicker (motion only)")]
     for ax in axes.flat[len(panels):]:
         ax.axis("off")
@@ -316,24 +317,21 @@ def plot_trend(trend, panels, title, a, path):
     plt.close(fig)
 
 
-def plot_noise_floor(floor, a, path):
+def plot_noise_floor(reference, a, path):
     import matplotlib
 
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
     from matplotlib.colors import LinearSegmentedColormap
 
-    shades = LinearSegmentedColormap.from_list("", SHADES[3::-1])
-    percent = 100 * floor.pivot(index="band", columns="speed", values="noise_floor")
+    shades = LinearSegmentedColormap.from_list("", SHADES[::-1])
+    percent = 100 * reference.pivot(index="band", columns="speed", values="noise_floor")
     fig, ax = plt.subplots(figsize=(8, 4.8))
-    ax.plot(percent.index, percent.max(axis=1), color="#222222", lw=5, alpha=0.25, label="largest value of the band")
     for i, speed in enumerate(a.speeds):
         ax.plot(percent.index, percent[speed], "-o", color=shades(i / max(len(a.speeds) - 1, 1)), lw=2, ms=5, label=f"{speed:g} px per frame")
-    for band, value in percent.max(axis=1).items():
-        ax.annotate(f"{value:.1f}", (band, value), (0, 8), textcoords="offset points", ha="center", fontsize=9, color="#333333")
     ax.set_ylim(0, 1.12 * percent.max().max())
-    ax.set_xticks(BANDS)
-    ax.set_xlabel("Band", fontsize=12)
+    ax.set_xticks(BANDS, [f"{band}\n{wavelength_of(band)}" for band in BANDS])
+    ax.set_xlabel("Band k and its peak wavelength (px)", fontsize=12)
     ax.set_ylabel("Noise floor (% of Φ)", fontsize=12)
     ax.set_title(f"Smallest distinguishable difference of Φ, cylinder {a.cover} % of the image", fontsize=12, pad=12)
     ax.grid(axis="y", color="#eeeeee", lw=0.6)
@@ -344,32 +342,29 @@ def plot_noise_floor(floor, a, path):
     plt.close(fig)
 
 
-def plot_smallest_amplitude(table, a, path):
+def plot_reference(reference, a, path):
     import matplotlib
 
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
-    from matplotlib.colors import LinearSegmentedColormap
+    from matplotlib.patches import Patch
 
-    fig, axes = plt.subplots(len(a.flicker_types), figsize=(8, 1 + len(a.flicker_types) * (0.7 + 0.23 * len(a.speeds))), sharex=True, sharey=True, squeeze=False)
-    steps = len(a.amplitudes)
-    cmap = LinearSegmentedColormap.from_list("", SHADES, steps)
-    cmap.set_bad("#f0efec")
-    for ax, kind in zip(axes.flat, a.flicker_types):
-        values = table.loc[kind].values
-        level = np.where(np.isfinite(values), np.searchsorted(a.amplitudes, np.nan_to_num(values)), np.nan)
-        ax.pcolormesh(level, cmap=cmap, vmin=-0.5, vmax=steps - 0.5, edgecolors="white", linewidth=2)
-        for (i, j), v in np.ndenumerate(values):
-            color = "white" if level[i, j] < 0.6 * steps else "#333333"
-            ax.text(j + 0.5, i + 0.5, f"{v:g}" if np.isfinite(v) else "–", ha="center", va="center", fontsize=8, color=color)
-        ax.set_yticks(np.arange(len(a.speeds)) + 0.5, [f"{s:g}" for s in a.speeds])
-        ax.set_xticks(np.arange(len(BANDS)) + 0.5, BANDS)
-        ax.set_title(name_of(kind), fontsize=10, loc="left")
-        ax.tick_params(length=0)
-        ax.spines[:].set_visible(False)
-    fig.suptitle(f"Smallest relative flicker amplitude that raises Φ above the noise floor\n(–: none), cylinder {a.cover} % of the image", fontsize=11)
-    fig.supxlabel("Band")
-    fig.supylabel("Motion (px per frame)")
+    fig, ax = plt.subplots(figsize=(9, 1.9 + 0.42 * len(a.speeds)))
+    for speed, band, floor, raises in reference.itertuples(index=False):
+        _, color, ink = RAISES[raises]
+        row = a.speeds.index(speed)
+        ax.add_patch(plt.Rectangle((band - 0.48, row - 0.46), 0.96, 0.92, color=color, lw=0))
+        ax.text(band, row, f"{100 * floor:.1f}", ha="center", va="center", fontsize=10, color=ink)
+    ax.set_xlim(BANDS[0] - 0.5, BANDS[-1] + 0.5)
+    ax.set_ylim(len(a.speeds) - 0.5, -0.5)
+    ax.set_xticks(BANDS, [f"{band}\n{wavelength_of(band)}" for band in BANDS])
+    ax.set_yticks(range(len(a.speeds)), [f"{speed:g}" for speed in a.speeds])
+    ax.set_xlabel("Band k and its peak wavelength (px)", fontsize=11)
+    ax.set_ylabel("Motion (px per frame)", fontsize=11)
+    ax.tick_params(length=0, labelsize=10)
+    ax.spines[:].set_visible(False)
+    ax.set_title(f"Noise floor in % of Φ (numbers) and flicker that raises Φ (color), cylinder {a.cover} % of the image", fontsize=11, pad=32)
+    ax.legend(handles=[Patch(color=color, label=label) for label, color, _ in RAISES.values()], loc="lower center", bbox_to_anchor=(0.5, 1), ncols=3, frameon=False, fontsize=10)
     fig.tight_layout()
     fig.savefig(path, dpi=200)
     plt.close(fig)
@@ -415,23 +410,16 @@ def main():
     result = pd.read_csv(path, keep_default_na=False, dtype={"flicker_type": str}).merge(sequences, on=CASE)
     trend = summarize(result)
     trend.to_csv(a.output_dir / "trend.csv", index=False, float_format="%.6g")
-    floor = noise_floor(trend)
-    floor.to_csv(a.output_dir / "noise_floor.csv", index=False, float_format="%.6g")
-    table = smallest_amplitude(trend, floor).loc[a.flicker_types]
-    table.to_csv(a.output_dir / "smallest_amplitude.csv", na_rep="none")
-    for speed in a.speeds:
-        panels = [(speed, band, f"Band {band} ({WL[band]:.0f} px)") for band in BANDS]
-        plot_trend(trend, panels, f"Motion {speed:g} px per frame", a, a.output_dir / f"trend_{speed:g}px.png")
+    reference = make_reference(trend)
+    reference.to_csv(a.output_dir / "reference.csv", index=False, float_format="%.6g")
+    slowest = a.speeds[0]
+    panels = [(slowest, band, f"Band {band} ({wavelength_of(band)} px)") for band in BANDS]
+    plot_trend(trend, panels, f"Motion {slowest:g} px per frame", a, a.output_dir / f"trend_{slowest:g}px.png")
     for band in BANDS:
         panels = [(speed, band, f"{speed:g} px per frame") for speed in a.speeds]
-        plot_trend(trend, panels, f"Band {band} ({WL[band]:.0f} px)", a, a.output_dir / f"trend_band{band}.png")
-    plot_noise_floor(floor, a, a.output_dir / "noise_floor.png")
-    plot_smallest_amplitude(table, a, a.output_dir / "smallest_amplitude.png")
-
-    print("\nNoise floor in % per speed and band")
-    print((100 * floor.pivot(index="speed", columns="band", values="noise_floor")).round(2).to_string())
-    print("\nSmallest relative flicker amplitude that raises theta by more than the noise floor")
-    print(table.to_string(na_rep="none"))
+        plot_trend(trend, panels, f"Band {band} ({wavelength_of(band)} px)", a, a.output_dir / f"trend_band{band}.png")
+    plot_noise_floor(reference, a, a.output_dir / "noise_floor.png")
+    plot_reference(reference, a, a.output_dir / "reference.png")
     return 0
 
 
