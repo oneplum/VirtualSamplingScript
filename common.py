@@ -251,6 +251,18 @@ def write_to_file(
         write_csv(output_path, rows)
 
 
+def read_noise_floor(values: list[str], bands) -> dict[int, float]:
+    if sum("=" not in v for v in values) > 1:
+        raise SystemExit("--noise-floor: only one number for all bands; use band=number for single bands")
+    floor = dict.fromkeys(bands, 0.0)
+    for v in sorted(values, key=lambda x: "=" in x):
+        band, number = v.split("=") if "=" in v else (None, v)
+        if band is not None and int(band) not in floor:
+            raise SystemExit(f"--noise-floor {v}: band {band} is not analysed")
+        floor.update({k: float(number) / 100 for k in (bands if band is None else [int(band)])})
+    return floor
+
+
 def parse_measurement_label(path: Path) -> tuple[ParsedLabel | None, str | None]:
     frame_basic = parse_name(path.name)
     if frame_basic.trans_type != "rot" or frame_basic.trans_axis != "y":
